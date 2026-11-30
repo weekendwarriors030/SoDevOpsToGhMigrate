@@ -230,6 +230,23 @@ def render_placeholder(project: str, d: dict, environment: str | None, used: dic
 
 # --------------------------------------------------------------------------- GitHub writes
 
+def existing_workflow(gh: GhClient, repo: str, base: str, pipeline: str) -> dict | None:
+    """The repo's workflow for this pipeline, if its file is on the default branch.
+
+    GitHub's workflow list also keeps workflows that only ran on a pull-request branch, even
+    after that branch is deleted, so the file itself is checked on the default branch.
+    """
+    slug = slugify(pipeline)
+    for w in gh.workflows(repo):
+        if (w.get("name", "").lower() == pipeline.lower()
+                or os.path.splitext(os.path.basename(w.get("path", "")))[0] == slug):
+            resp = gh._call("GET", f"{gh._repo_path(repo)}/contents/{quote(w['path'])}",
+                            params={"ref": base})
+            if resp.ok:
+                return w
+    return None
+
+
 def available_golden_paths(gh: GhClient, repo: str, ref: str) -> dict[str, str]:
     """Golden paths that really exist in the templates repo."""
     found = {}
@@ -333,10 +350,8 @@ def main() -> int:
                 log.warning("[skipped] %s: GitHub repo %s not found", d["name"], repo)
                 continue
             base = info["default_branch"]
-            if gh.has_workflow(repo, d["name"]):
-                existing = next(w for w in gh.workflows(repo)
-                                if w.get("name", "").lower() == d["name"].lower()
-                                or w.get("path", "").endswith(f"/{slugify(d['name'])}.yml"))
+            existing = existing_workflow(gh, repo, base, d["name"])
+            if existing:
                 status = "exists"
                 if args.trigger and not args.dry_run:
                     try:
