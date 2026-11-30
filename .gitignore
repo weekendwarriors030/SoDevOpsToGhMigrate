@@ -1,0 +1,18 @@
+# Credentials and migration data - never commit
+.env
+.env.*
+!.env.example
+secrets.json
+mapping.json
+repos.csv
+pipelines.csv
+*.bak
+
+# Run output
+step*_report.csv
+logs/
+*.octoshift*.log
+
+# Python
+__pycache__/
+.venv/

@@ -1,0 +1,21 @@
+{
+  "variableGroups": {
+    "MyProject/Shared-Settings": {
+      "target": "org",
+      "visibility": "selected",
+      "repos": ["repo-a", "repo-b"]
+    },
+    "MyProject/Prod-Config": {
+      "target": "environment",
+      "environment": "production",
+      "repos": ["repo-a"]
+    },
+    "MyProject/Build-Settings": {
+      "target": "repo",
+      "repos": ["repo-b"]
+    },
+    "MyProject/Legacy": {
+      "target": "skip"
+    }
+  }
+}
