@@ -51,6 +51,13 @@ from common import (AdoClient, ApiError, GhClient, RepoIndex, _check, base_parse
 
 # archetype -> file in GOLDEN_PATH_REPO/.github/workflows/
 GOLDEN_PATHS = {"nuget": "nuget.yml", "dotnet-ci": "dotnet-ci.yml", "container": "container.yml"}
+# A called workflow may only use the permissions the caller grants it, so the caller job has to
+# grant what the golden path's jobs request (nuget/container: packages: write, for publishing).
+GOLDEN_PERMISSIONS = {
+    "nuget": {"contents": "read", "packages": "write"},
+    "container": {"contents": "read", "packages": "write"},
+    "dotnet-ci": {"contents": "read"},
+}
 PR_BRANCH = "migratie/golden-path"
 
 
@@ -177,6 +184,10 @@ def render_golden(project: str, d: dict, archetype: str, params: dict, uses: str
         "  build:",
         f"    uses: {uses}",
     ]
+    perms = GOLDEN_PERMISSIONS.get(archetype)
+    if perms:
+        lines.append("    permissions:")
+        lines += [f"      {k}: {v}" for k, v in perms.items()]
     if params:
         lines.append("    with:")
         lines += [f"      {k}: {json.dumps(v)}" for k, v in params.items()]
