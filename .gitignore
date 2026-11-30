@@ -16,3 +16,45 @@ logs/
 # Python
 __pycache__/
 .venv/
+
+# --- Hardening: secrets, keys, logs, reports ---
+.env
+.env.*
+!.env.example
+*.env
+secrets.json
+secrets.json.*
+secrets.*.json
+!secrets.example.json
+mapping.json
+*.pem
+*.key
+*.pfx
+*.p12
+*.crt
+*.token
+*.tfvars
+*.tfstate*
+credentials*
+*.log
+*.log.*
+logs/
+*.csv
+*_report.*
+*.bak
+*.tmp
+*.swp
+
+# Python / tooling
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.claude/settings.local.json
