@@ -1,8 +1,8 @@
 # SoDevOpsToGhMigrate
 
-A toolchain that migrates repos, variables and secrets from Azure DevOps to GitHub.
+A toolchain that migrates repos, variables and secrets from Azure DevOps to GitHub, then creates Azure Pipelines backed by the migrated GitHub repos.
 
-Six separate runners that copy repos, variables and secrets from an Azure DevOps organization to a GitHub organization, **wave by wave**. **Azure DevOps is only read, never changed**: it stays the untouched source, and a read-only ADO PAT is enough. Steps 2, 4 and 5 have `--dry-run`, every step except 1 and 3 writes a `stepN_report.csv`, and every step is safe to run again.
+Seven separate runners manage the migration, **wave by wave**. Steps 1-6 read Azure DevOps and prepare GitHub; step 7 creates missing Azure Pipelines in the selected target project. Steps 2, 4, 5 and 7 have `--dry-run`, every step except 1 and 3 writes a `stepN_report.csv`, and step 7 skips pipelines already connected to the GitHub repo.
 
 | Step | Runner | What it does |
 |---|---|---|
@@ -12,13 +12,14 @@ Six separate runners that copy repos, variables and secrets from an Azure DevOps
 | 4 | `step4_migrate_variables.py` | Creates the GitHub variables, secrets and environments |
 | 5 | `step5_placeholder_workflows.py` | Creates an empty placeholder workflow per ADO pipeline (same name, using its variables and secrets) |
 | 6 | `step6_validate.py` | Checks repos, branches/commits, variables, secrets and workflows |
+| 7 | `step7_create_ado_pipelines.py` | Finds or creates an Azure Pipeline for each migrated GitHub repo |
 
 ## Quick start: one runner
 
 ```powershell
-python run_migration.py --wave 1               # all steps (1-6) for wave 1
+python run_migration.py --wave 1               # all steps (1-7) for wave 1
 python run_migration.py --wave 1 --steps 3-5   # only steps 3, 4 and 5
-python run_migration.py --wave 1 --steps 2,4,6 # selected steps
+python run_migration.py --wave 1 --steps 2,4,7 # selected steps
 python run_migration.py --wave 1 --dry-run     # change nothing
 ```
 
@@ -47,6 +48,12 @@ gh extension install github/gh-ado2gh
 copy mapping.example.json mapping.json    # optional, see "Variable routing"
 ```
 
+For step 7, set `ADO_GITHUB_SERVICE_CONNECTION_ID` in `.env`. Optionally set
+`ADO_PIPELINE_PROJECT` to create all pipelines in one ADO project; when blank, each repo's
+source project is used. The defaults are branch `master` and YAML path `azure-pipelines.yml`;
+set `ADO_PIPELINE_BRANCH` / `ADO_PIPELINE_YAML_PATH` if your repos use different values. The
+ADO PAT needs permission to create pipelines and use the shared GitHub service connection.
+
 ## Running a wave
 
 ```powershell
@@ -67,6 +74,9 @@ python step5_placeholder_workflows.py --wave 1 --dry-run   # previews in logs/
 python step5_placeholder_workflows.py --wave 1 --trigger  # --trigger: run once so it shows in the Actions tab
 
 python step6_validate.py --wave 1               # exit code 1 if anything fails
+
+python step7_create_ado_pipelines.py --wave 1 --dry-run
+python step7_create_ado_pipelines.py --wave 1
 ```
 
 Instead of `--wave N` you can select repos with `--repo name` or `--repo project/name` (both repeatable), or `--all`.
@@ -130,7 +140,15 @@ With `--trigger`, each placeholder runs once (it only echoes a message), so it s
 - every variable step 4 plans exists with the same value, and every secret exists (secret values can't be read back);
 - every pipeline has a workflow.
 
+**Step 7 (Azure Pipelines)** gets the existing build definitions once per target ADO project
+and indexes GitHub-backed pipelines by repository. It skips a repo if that project already has
+a pipeline connected to it; otherwise it runs `az pipelines create` with the configured
+service connection, branch, and YAML path. Set `ADO_PIPELINE_PROJECT` to target one project
+for the whole wave, or leave it blank to use each repo's source project. The first pipeline
+creation can queue a run, so make sure its referenced variable groups and other protected
+resources are present and authorized.
+
 ## Not migrated
-Cutover (disabling ADO pipelines, locking ADO repos) is deliberately left out: the toolchain never changes Azure DevOps.
+Cutover (disabling pipelines, locking source repos) is deliberately left out.
 
 Classic release pipelines, ADO environments (approvals and checks), service connections (use OIDC with `azure/login`), secure files, and the pipeline logic itself (use GitHub Actions Importer, or convert by hand).

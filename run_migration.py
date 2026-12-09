@@ -1,10 +1,10 @@
-"""Run the whole ADO -> GitHub migration (steps 1-6) for a wave, with a pause to fill in secrets.
-Azure DevOps is only read, never changed.
+"""Run the ADO -> GitHub migration (steps 1-7) for a wave, with a pause to fill in secrets.
+Step 7 creates Azure Pipelines in the configured target project for migrated GitHub repos.
 
     python run_migration.py --wave 1                  # all steps
     python run_migration.py --wave 1 --steps 3-5      # only steps 3, 4 and 5
     python run_migration.py --wave 1 --steps 2,4,6    # selected steps
-    python run_migration.py --wave 1 --dry-run        # change nothing (steps 2, 4, 5 dry-run)
+    python run_migration.py --wave 1 --dry-run        # preview steps 2, 4, 5 and 7
 
 Pauses:
   after step 1  if the selection matches no repos (edit 'wave' in repos.csv, type continue)
@@ -33,8 +33,9 @@ STEPS = {
     4: ("Migrate variables & secrets", "step4_migrate_variables.py"),
     5: ("Placeholder workflows", "step5_placeholder_workflows.py"),
     6: ("Validate", "step6_validate.py"),
+    7: ("Create Azure Pipelines for GitHub repos", "step7_create_ado_pipelines.py"),
 }
-DRY_RUN_STEPS = {2, 4, 5}
+DRY_RUN_STEPS = {2, 4, 5, 7}
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -46,7 +47,7 @@ def parse_steps(text: str) -> list[int]:
         lo, _, hi = part.partition("-")
         steps.update(range(int(lo), int(hi or lo) + 1))
     if not steps or not steps <= set(STEPS):
-        raise SystemExit(f"--steps must use step numbers 1-6, got '{text}'")
+        raise SystemExit(f"--steps must use step numbers 1-7, got '{text}'")
     return sorted(steps)
 
 
@@ -227,7 +228,7 @@ def secrets_pause(args) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--steps", default="1-6", help="steps to run, e.g. 1-6 (default), 3-5, 2,4,6")
+    parser.add_argument("--steps", default="1-7", help="steps to run, e.g. 1-7 (default), 3-5, 2,4,7")
     parser.add_argument("--wave", action="append", default=[], help="wave(s) from repos.csv")
     parser.add_argument("--repo", action="append", default=[], help="repo or project/repo")
     parser.add_argument("--all", action="store_true", help="every repo in repos.csv")
