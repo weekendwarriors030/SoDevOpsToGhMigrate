@@ -1,5 +1,5 @@
 """Run the ADO -> GitHub migration (steps 1-7) for a wave, with a pause to fill in secrets.
-Step 7 creates Azure Pipelines in the configured target project for migrated GitHub repos.
+Step 7 creates Azure Pipelines in each repo's source project for migrated GitHub repos.
 
     python run_migration.py --wave 1                  # all steps
     python run_migration.py --wave 1 --steps 3-5      # only steps 3, 4 and 5

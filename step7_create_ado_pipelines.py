@@ -1,13 +1,13 @@
 """Step 7 - Create Azure Pipelines for the migrated GitHub repositories.
 
-Loads existing build definitions once per target ADO project, skips any pipeline already
-connected to the GitHub repo, and creates the missing ones with ``az pipelines create``.
+Loads existing build definitions once per ADO project, skips any pipeline already connected
+to the GitHub repo, and creates missing pipelines. The ADO project is always the repo's source
+project.
 
 Configuration:
   ADO_GITHUB_SERVICE_CONNECTION_ID  shared GitHub service connection ID (required)
-  ADO_PIPELINE_PROJECT              target project; defaults to each repo's ADO project
   ADO_PIPELINE_BRANCH               branch to build (default: master)
-  ADO_PIPELINE_YAML_PATH            YAML path in each GitHub repo (default: azure-pipelines.yml)
+  ADO_PIPELINE_YAML_PATH            path to the pipeline YAML file (default: azure-pipelines.yml)
 
 Usage:
     python step7_create_ado_pipelines.py --wave 1 --dry-run
@@ -59,10 +59,9 @@ def existing_github_pipelines(ado: AdoClient, project: str, gh_org: str) -> dict
 
 def main() -> int:
     parser = base_parser(__doc__)
-    parser.add_argument("--target-project", help="target ADO project (defaults to each source project)")
     parser.add_argument("--service-connection-id", help="GitHub service connection ID")
     parser.add_argument("--branch", help="branch to build (default: ADO_PIPELINE_BRANCH or master)")
-    parser.add_argument("--yaml-path", help="pipeline YAML path (default: ADO_PIPELINE_YAML_PATH or azure-pipelines.yml)")
+    parser.add_argument("--yaml-path", help="force this pipeline YAML path for every selected repo")
     parser.add_argument("--report", default="step7_report.csv")
     args = parser.parse_args()
     setup_logging()
@@ -72,7 +71,6 @@ def main() -> int:
                              or os.getenv("ADO_GITHUB_SERVICE_CONNECTION_ID", "").strip())
     if not service_connection_id:
         raise SystemExit("Set ADO_GITHUB_SERVICE_CONNECTION_ID in .env or pass --service-connection-id")
-    default_project = args.target_project or os.getenv("ADO_PIPELINE_PROJECT", "").strip()
     branch = args.branch or os.getenv("ADO_PIPELINE_BRANCH", "master").strip() or "master"
     yaml_path = (args.yaml_path or os.getenv("ADO_PIPELINE_YAML_PATH", "azure-pipelines.yml").strip()
                  or "azure-pipelines.yml")
@@ -85,11 +83,10 @@ def main() -> int:
     selected = select_repos(all_rows, args)
     ado = AdoClient(cfg.ado_org_url, cfg.ado_pat)
 
-    # One cached ADO definitions listing per target project, not one lookup per repo.
-    target_projects = sorted({default_project or row["ado_project"] for row in selected})
+    # The ADO project stays the repo's source project. List definitions once per project.
+    projects = sorted({row["ado_project"] for row in selected})
     by_project = {project: existing_github_pipelines(ado, project, cfg.gh_org)
-                  for project in target_projects}
-
+                  for project in projects}
     env = {
         **os.environ,
         "AZURE_DEVOPS_EXT_PAT": cfg.ado_pat,
@@ -99,7 +96,7 @@ def main() -> int:
     failures = 0
     for row in selected:
         repo = row["gh_repo"]
-        project = default_project or row["ado_project"]
+        project = row["ado_project"]
         key = f"{cfg.gh_org}/{repo}".casefold()
         existing = by_project[project].get(key, [])
         if existing:

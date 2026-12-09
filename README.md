@@ -2,7 +2,7 @@
 
 A toolchain that migrates repos, variables and secrets from Azure DevOps to GitHub, then creates Azure Pipelines backed by the migrated GitHub repos.
 
-Seven separate runners manage the migration, **wave by wave**. Steps 1-6 read Azure DevOps and prepare GitHub; step 7 creates missing Azure Pipelines in the selected target project. Steps 2, 4, 5 and 7 have `--dry-run`, every step except 1 and 3 writes a `stepN_report.csv`, and step 7 skips pipelines already connected to the GitHub repo.
+Seven separate runners manage the migration, **wave by wave**. Steps 1-6 read Azure DevOps and prepare GitHub; step 7 creates missing Azure Pipelines in each repo's source project. Steps 2, 4, 5 and 7 have `--dry-run`, every step except 1 and 3 writes a `stepN_report.csv`, and step 7 skips pipelines already connected to the GitHub repo.
 
 | Step | Runner | What it does |
 |---|---|---|
@@ -48,11 +48,11 @@ gh extension install github/gh-ado2gh
 copy mapping.example.json mapping.json    # optional, see "Variable routing"
 ```
 
-For step 7, set `ADO_GITHUB_SERVICE_CONNECTION_ID` in `.env`. Optionally set
-`ADO_PIPELINE_PROJECT` to create all pipelines in one ADO project; when blank, each repo's
-source project is used. The defaults are branch `master` and YAML path `azure-pipelines.yml`;
-set `ADO_PIPELINE_BRANCH` / `ADO_PIPELINE_YAML_PATH` if your repos use different values. The
-ADO PAT needs permission to create pipelines and use the shared GitHub service connection.
+For step 7, set `ADO_GITHUB_SERVICE_CONNECTION_ID` in `.env`. Pipelines are always created in
+each repo's source ADO project. The branch defaults to `master`; the YAML path defaults to
+`azure-pipelines.yml` at the repo root. Set `ADO_PIPELINE_BRANCH` or `ADO_PIPELINE_YAML_PATH`
+if your repos use different values. The ADO PAT needs permission to create pipelines and use
+the shared GitHub service connection.
 
 ## Running a wave
 
@@ -140,13 +140,13 @@ With `--trigger`, each placeholder runs once (it only echoes a message), so it s
 - every variable step 4 plans exists with the same value, and every secret exists (secret values can't be read back);
 - every pipeline has a workflow.
 
-**Step 7 (Azure Pipelines)** gets the existing build definitions once per target ADO project
-and indexes GitHub-backed pipelines by repository. It skips a repo if that project already has
-a pipeline connected to it; otherwise it runs `az pipelines create` with the configured
-service connection, branch, and YAML path. Set `ADO_PIPELINE_PROJECT` to target one project
-for the whole wave, or leave it blank to use each repo's source project. The first pipeline
-creation can queue a run, so make sure its referenced variable groups and other protected
-resources are present and authorized.
+**Step 7 (Azure Pipelines)** gets the existing build definitions once per ADO project and
+indexes GitHub-backed pipelines by repository. It skips a repo if its source project already
+has a pipeline connected to it; otherwise it runs `az pipelines create` with the configured
+service connection, branch, and YAML path. Azure Pipelines usually uses `azure-pipelines.yml`
+at the repo root. Set `ADO_PIPELINE_YAML_PATH` when the YAML lives elsewhere. The first
+pipeline creation can queue a run, so make sure its referenced variable groups and other
+protected resources are present and authorized.
 
 ## Not migrated
 Cutover (disabling pipelines, locking source repos) is deliberately left out.
