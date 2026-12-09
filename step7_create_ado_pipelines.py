@@ -23,24 +23,9 @@ import shutil
 import subprocess
 import sys
 from datetime import datetime
-from urllib.parse import urlparse
 
-from common import (AdoClient, base_parser, load_config, load_repos, log, select_repos,
+from common import (AdoClient, base_parser, github_repo_key, load_migration_context, log,
                     setup_logging, write_report)
-
-
-def github_repo_key(value: str, default_org: str) -> str:
-    """Normalize a GitHub repo URL or name to owner/repo."""
-    if not value:
-        return ""
-    path = urlparse(value).path if "://" in value else value
-    parts = [part for part in path.strip("/").split("/") if part]
-    if not parts:
-        return ""
-    parts[-1] = parts[-1].removesuffix(".git")
-    if len(parts) == 1:
-        parts.insert(0, default_org)
-    return "/".join(parts[-2:]).casefold()
 
 
 def existing_github_pipelines(ado: AdoClient, project: str, gh_org: str) -> dict[str, list[dict]]:
@@ -66,7 +51,8 @@ def main() -> int:
     args = parser.parse_args()
     setup_logging()
 
-    cfg = load_config(args.env_file)
+    context = load_migration_context(args, include_github=False)
+    cfg = context.cfg
     service_connection_id = (args.service_connection_id
                              or os.getenv("ADO_GITHUB_SERVICE_CONNECTION_ID", "").strip())
     if not service_connection_id:
@@ -79,9 +65,8 @@ def main() -> int:
     if not az_cli:
         raise SystemExit("Azure CLI 'az' was not found on PATH")
 
-    all_rows = load_repos(cfg.repos_csv)
-    selected = select_repos(all_rows, args)
-    ado = AdoClient(cfg.ado_org_url, cfg.ado_pat)
+    selected = context.selected
+    ado = context.ado
 
     # The ADO project stays the repo's source project. List definitions once per project.
     projects = sorted({row["ado_project"] for row in selected})

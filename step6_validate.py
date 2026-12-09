@@ -15,8 +15,8 @@ from __future__ import annotations
 
 import sys
 
-from common import (AdoClient, GhClient, RepoIndex, base_parser, load_config, load_repos, log,
-                    select_repos, setup_logging, write_report)
+from common import (RepoIndex, base_parser, load_migration_context, log, setup_logging,
+                    write_report)
 from step4_migrate_variables import build_plan, plan_config
 
 
@@ -25,11 +25,10 @@ def main() -> int:
     parser.add_argument("--report", default="step6_report.csv")
     args = parser.parse_args()
     setup_logging()
-    cfg = load_config(args.env_file)
-    ado = AdoClient(cfg.ado_org_url, cfg.ado_pat)
-    gh = GhClient(cfg.gh_api_url, cfg.gh_org, cfg.gh_token, dry_run=True)
-    all_rows = load_repos(cfg.repos_csv)
-    selected = select_repos(all_rows, args)
+    context = load_migration_context(args, gh_dry_run=True)
+    cfg, ado, gh = context.cfg, context.ado, context.gh
+    assert gh is not None
+    selected = context.selected
     report: list[dict] = []
 
     def check(repo: str, what: str, ok: bool, detail: str = "") -> None:
@@ -65,7 +64,7 @@ def main() -> int:
 
     # Variables / secrets: compare GitHub with what step 4 would set
     if present:
-        plan = build_plan(ado, gh, plan_config(cfg), all_rows, present)
+        plan = build_plan(ado, gh, plan_config(cfg), context.all_rows, present)
         cache: dict[tuple[str, str], dict] = {}
         results: dict[tuple[str, str], list[str]] = {}
         for item in plan.items.values():

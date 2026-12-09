@@ -17,14 +17,12 @@ Usage:
 
 from __future__ import annotations
 
-import json
-import os
 import sys
 from dataclasses import dataclass, field
 
 from common import (AdoClient, ApiError, GhClient, RepoIndex, base_parser, gh_name,
-                    is_placeholder, is_split_entry, load_config, load_repos, log, select_repos,
-                    setup_logging, write_report)
+                    is_placeholder, is_split_entry, load_migration_context, log,
+                    read_json_file, setup_logging, write_report)
 
 VALID_TARGETS = {"repo", "environment", "org", "skip"}
 REPORT_FIELDS = ["source", "ado_variable", "target", "gh_name", "type", "status", "detail"]
@@ -267,14 +265,6 @@ def execute(plan: Plan, gh: GhClient) -> int:
     return failures
 
 
-def load_json(path: str, label: str) -> dict:
-    if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
-        log.info("No %s found at '%s', continuing without it", label, path)
-        return {}
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
-
-
 def plan_config(cfg) -> dict:
     default_linked = cfg.setting("DEFAULT_LINKED_GROUP_TARGET", "repo")
     org_visibility = cfg.setting("GH_ORG_VARIABLE_VISIBILITY", "private")
@@ -283,8 +273,8 @@ def plan_config(cfg) -> dict:
     if org_visibility not in ("all", "private", "selected"):
         raise SystemExit("GH_ORG_VARIABLE_VISIBILITY must be all, private or selected")
     return {
-        "mapping": load_json(cfg.setting("MAPPING_FILE", "mapping.json"), "mapping file"),
-        "secrets": load_json(cfg.setting("SECRETS_FILE", "secrets.json"), "secrets file"),
+        "mapping": read_json_file(cfg.setting("MAPPING_FILE", "mapping.json"), "mapping file"),
+        "secrets": read_json_file(cfg.setting("SECRETS_FILE", "secrets.json"), "secrets file"),
         "default_linked_target": default_linked,
         "org_visibility": org_visibility,
         "force_listed_secrets": cfg.flag("SECRETS_FILE_FORCES_SECRET", True),
@@ -299,13 +289,11 @@ def main() -> int:
                              "(those secrets are skipped)")
     args = parser.parse_args()
     setup_logging()
-    cfg = load_config(args.env_file)
-    ado = AdoClient(cfg.ado_org_url, cfg.ado_pat)
-    gh = GhClient(cfg.gh_api_url, cfg.gh_org, cfg.gh_token, args.dry_run)
-    all_rows = load_repos(cfg.repos_csv)
-    selected = select_repos(all_rows, args)
+    context = load_migration_context(args)
+    cfg, ado, gh = context.cfg, context.ado, context.gh
+    assert gh is not None
 
-    plan = build_plan(ado, gh, plan_config(cfg), all_rows, selected)
+    plan = build_plan(ado, gh, plan_config(cfg), context.all_rows, context.selected)
     missing = sorted({f"{r['source']} -> {r['ado_variable']}" for r in plan.report
                       if r["detail"].startswith("secret value missing")})
     if missing:

@@ -15,26 +15,18 @@ Usage:
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import sys
 from datetime import datetime
 
-from common import (SECRET_PLACEHOLDER, AdoClient, RepoIndex, base_parser, is_split_entry,
-                    load_config, load_repos, log, select_repos, setup_logging)
-
-
-def to_split(entry) -> dict:
-    """Convert a legacy {"NAME": "value"} entry (everything was a secret) to the split format."""
-    if is_split_entry(entry):
-        return {"variables": dict(entry.get("variables") or {}),
-                "secrets": dict(entry.get("secrets") or {})}
-    return {"variables": {}, "secrets": dict(entry or {})}
+from common import (SECRET_PLACEHOLDER, RepoIndex, base_parser, load_migration_context, log,
+                    placeholder_secret_entries, read_json_file, setup_logging,
+                    split_secret_entry, write_json_file)
 
 
 def merge(existing: dict, key: str, ado_vars: dict, all_secret: bool, stats: dict) -> None:
-    entry = to_split(existing.get(key))
+    entry = split_secret_entry(existing.get(key))
     for name, meta in (ado_vars or {}).items():
         meta = meta or {}
         if name in entry["variables"] or name in entry["secrets"]:
@@ -55,45 +47,35 @@ def main() -> int:
     parser.add_argument("--output", help="output file (default: SECRETS_FILE from .env)")
     args = parser.parse_args()
     setup_logging()
-    cfg = load_config(args.env_file)
+    context = load_migration_context(args, include_github=False)
     output = args.output or os.getenv("SECRETS_FILE") or "secrets.json"
-    ado = AdoClient(cfg.ado_org_url, cfg.ado_pat)
-    selected = select_repos(load_repos(cfg.repos_csv), args)
-    index = RepoIndex(selected)
+    index = RepoIndex(context.selected)
 
-    data: dict = {}
+    data = read_json_file(output)
     if os.path.exists(output) and os.path.getsize(output) > 0:
-        with open(output, encoding="utf-8") as f:
-            text = f.read()
-        if text.strip():
-            data = json.loads(text)
-            backup = f"{output}.{datetime.now():%Y%m%d-%H%M%S}.bak"
-            shutil.copyfile(output, backup)
-            log.info("Existing %s backed up to %s; filled-in values are kept", output, backup)
+        backup = f"{output}.{datetime.now():%Y%m%d-%H%M%S}.bak"
+        shutil.copyfile(output, backup)
+        log.info("Existing %s backed up to %s; filled-in values are kept", output, backup)
     groups = data.setdefault("variableGroups", {})
     pipelines = data.setdefault("pipelines", {})
     for section in (groups, pipelines):
         for key in list(section):
-            section[key] = to_split(section[key])
+            section[key] = split_secret_entry(section[key])
 
     stats = {"variables": 0, "secrets": 0, "kept": 0}
-    for project in sorted({r["ado_project"] for r in selected}):
+    for project in sorted({r["ado_project"] for r in context.selected}):
         log.info("Project: %s", project)
-        for group in ado.variable_groups(project):
+        for group in context.ado.variable_groups(project):
             merge(groups, f"{project}/{group['name']}", group.get("variables"),
                   group.get("type") == "AzureKeyVault", stats)
-        for defn in ado.all_build_definitions(project):
+        for defn in context.ado.all_build_definitions(project):
             if index.for_definition(project, defn):
                 merge(pipelines, f"{project}/{defn['name']}", defn.get("variables"), False, stats)
 
-    with open(output, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-        f.write("\n")
+    write_json_file(output, data)
 
     todo = [f"{section}: {key} -> {name}"
-            for section in ("variableGroups", "pipelines")
-            for key, entry in data[section].items()
-            for name, value in entry["secrets"].items() if value == SECRET_PLACEHOLDER]
+            for section, key, name in placeholder_secret_entries(data)]
     log.info("Wrote %s: %d new variables, %d new secrets, %d existing entries kept",
              output, stats["variables"], stats["secrets"], stats["kept"])
     if todo:
