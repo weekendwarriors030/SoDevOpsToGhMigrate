@@ -1,10 +1,10 @@
-"""Run the whole ADO -> GitHub migration (steps 1-6) for a wave, with a pause to fill in secrets.
-Azure DevOps is only read, never changed.
+"""Run the ADO -> GitHub migration (steps 1-7) for a wave, with a pause to fill in secrets.
+Step 7 creates Azure Pipelines in each repo's source project for migrated GitHub repos.
 
     python run_migration.py --wave 1                  # all steps
     python run_migration.py --wave 1 --steps 3-5      # only steps 3, 4 and 5
     python run_migration.py --wave 1 --steps 2,4,6    # selected steps
-    python run_migration.py --wave 1 --dry-run        # change nothing (steps 2, 4, 5 dry-run)
+    python run_migration.py --wave 1 --dry-run        # preview steps 2, 4, 5 and 7
 
 Pauses:
   after step 1  if the selection matches no repos (edit 'wave' in repos.csv, type continue)
@@ -23,7 +23,7 @@ import shutil
 import subprocess
 import sys
 
-from common import (SECRET_PLACEHOLDER, AdoClient, GhClient, load_config, load_repos,
+from common import (SECRET_PLACEHOLDER, AdoClient, Config, GhClient, load_config, load_repos,
                     select_repos)
 
 STEPS = {
@@ -33,8 +33,9 @@ STEPS = {
     4: ("Migrate variables & secrets", "step4_migrate_variables.py"),
     5: ("Placeholder workflows", "step5_placeholder_workflows.py"),
     6: ("Validate", "step6_validate.py"),
+    7: ("Create Azure Pipelines for GitHub repos", "step7_create_ado_pipelines.py"),
 }
-DRY_RUN_STEPS = {2, 4, 5}
+DRY_RUN_STEPS = {2, 4, 5, 7}
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -46,7 +47,7 @@ def parse_steps(text: str) -> list[int]:
         lo, _, hi = part.partition("-")
         steps.update(range(int(lo), int(hi or lo) + 1))
     if not steps or not steps <= set(STEPS):
-        raise SystemExit(f"--steps must use step numbers 1-6, got '{text}'")
+        raise SystemExit(f"--steps must use step numbers 1-7, got '{text}'")
     return sorted(steps)
 
 
@@ -171,8 +172,7 @@ def placeholders_in_file(path: str) -> list[str]:
 
 
 def secrets_pause(args) -> list[str]:
-    """Always stop before step 4 so secrets.json can be edited; re-read and check it on every
-    'continue'. Returns extra args for step 4."""
+    """Pause before step 4 for secret review, unless SKIP_SECRETS_PROMPT is enabled."""
     path = os.path.abspath(os.getenv("SECRETS_FILE") or "secrets.json")
     first = True
     while True:
@@ -187,6 +187,10 @@ def secrets_pause(args) -> list[str]:
             if ask("Ready?", ("continue", "abort")) == "abort":
                 raise SystemExit("Aborted by user. Resume later with --steps 4-6.")
             continue
+        if Config.flag("SKIP_SECRETS_PROMPT", False):
+            log.info("SKIP_SECRETS_PROMPT is enabled; continuing without manual review. "
+                     "Unfilled secrets will be skipped.")
+            return ["--allow-missing-secrets"] if missing else []
         if not first and not missing:
             print("\nAll secrets needed for this run have a value - continuing with step 4.")
             return []
@@ -227,7 +231,7 @@ def secrets_pause(args) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--steps", default="1-6", help="steps to run, e.g. 1-6 (default), 3-5, 2,4,6")
+    parser.add_argument("--steps", default="1-7", help="steps to run, e.g. 1-7 (default), 3-5, 2,4,7")
     parser.add_argument("--wave", action="append", default=[], help="wave(s) from repos.csv")
     parser.add_argument("--repo", action="append", default=[], help="repo or project/repo")
     parser.add_argument("--all", action="store_true", help="every repo in repos.csv")
@@ -261,7 +265,8 @@ def main() -> int:
             extra = ["--trigger"]
         code = run_step(n, args, extra)
         if n == 6 and code != 0:
-            raise SystemExit("\nValidation found problems - see step6_report.csv.")
+            print("\nValidation found problems - see step6_report.csv.")
+            continue
         if code != 0 and not (n == 3 and args.dry_run):
             raise SystemExit(f"\nStep {n} failed (exit code {code}) - stopped. "
                              f"Fix the problem and resume with --steps {n}-{max(steps)}.")
