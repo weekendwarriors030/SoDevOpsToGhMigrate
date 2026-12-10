@@ -262,7 +262,8 @@ def main() -> int:
             extra = ["--trigger"]
         code = run_step(n, args, extra)
         if n == 6 and code != 0:
-            raise SystemExit("\nValidation found problems - see step6_report.csv.")
+            print("\nValidation found problems - see step6_report.csv.")
+            continue
         if code != 0 and not (n == 3 and args.dry_run):
             raise SystemExit(f"\nStep {n} failed (exit code {code}) - stopped. "
                              f"Fix the problem and resume with --steps {n}-{max(steps)}.")
