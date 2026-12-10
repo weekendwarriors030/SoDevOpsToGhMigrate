@@ -23,7 +23,7 @@ import shutil
 import subprocess
 import sys
 
-from common import (SECRET_PLACEHOLDER, AdoClient, GhClient, load_config, load_repos,
+from common import (SECRET_PLACEHOLDER, AdoClient, Config, GhClient, load_config, load_repos,
                     select_repos)
 
 STEPS = {
@@ -172,8 +172,7 @@ def placeholders_in_file(path: str) -> list[str]:
 
 
 def secrets_pause(args) -> list[str]:
-    """Always stop before step 4 so secrets.json can be edited; re-read and check it on every
-    'continue'. Returns extra args for step 4."""
+    """Pause before step 4 for secret review, unless SKIP_SECRETS_PROMPT is enabled."""
     path = os.path.abspath(os.getenv("SECRETS_FILE") or "secrets.json")
     first = True
     while True:
@@ -188,6 +187,10 @@ def secrets_pause(args) -> list[str]:
             if ask("Ready?", ("continue", "abort")) == "abort":
                 raise SystemExit("Aborted by user. Resume later with --steps 4-6.")
             continue
+        if Config.flag("SKIP_SECRETS_PROMPT", False):
+            log.info("SKIP_SECRETS_PROMPT is enabled; continuing without manual review. "
+                     "Unfilled secrets will be skipped.")
+            return ["--allow-missing-secrets"] if missing else []
         if not first and not missing:
             print("\nAll secrets needed for this run have a value - continuing with step 4.")
             return []

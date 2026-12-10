@@ -29,6 +29,7 @@ python run_migration.py --wave 1 --dry-run     # change nothing
   - Edit and save the file, then type `continue`. The runner reads the file again and checks that it's valid JSON and that this run's secrets have a value. If not, it asks again.
   - `skip` migrates without the missing secrets; `abort` stops.
   - Placeholders are **never** pushed to GitHub: step 4 skips any secret that still has the placeholder value.
+- Set `SKIP_SECRETS_PROMPT=true` in `.env` to bypass this pause. Step 4 proceeds without unfilled secrets; populated values in `secrets.json` are still used.
 - **After step 1**, if your `--wave` or `--repo` selection matches no repos, it asks you to fill in the `wave` column in `repos.csv`.
 
 If a step fails, the runner stops and tells you which `--steps` to resume with. Other options:
