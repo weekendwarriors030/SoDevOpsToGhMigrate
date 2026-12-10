@@ -107,7 +107,7 @@ def main() -> int:
                            "status": "exists", "detail": "GitHub repo already has an ADO pipeline"})
             continue
 
-        pipeline_name = f"{repo}-{datetime.now().strftime('%H%I%S')}"
+        pipeline_name = f"{repo}-{datetime.now().strftime('%H%M%S')}"
         command = [az_cli, "pipelines", "create", "--name", pipeline_name,
                    "--repository", f"https://github.com/{cfg.gh_org}/{repo}",
                    "--repository-type", "github", "--branch", branch,
