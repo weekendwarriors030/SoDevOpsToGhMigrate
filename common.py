@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import csv
+import json
 import logging
 import os
 import re
@@ -68,6 +69,20 @@ def gh_repo_name(ado_repo: str) -> str:
 
 def slugify(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "pipeline"
+
+
+def github_repo_key(value: str, default_org: str) -> str:
+    """Normalize a GitHub repository URL or short name to a case-folded owner/repo key."""
+    if not value:
+        return ""
+    path = urlparse(value).path if "://" in value else value
+    parts = [part for part in path.strip("/").split("/") if part]
+    if not parts:
+        return ""
+    parts[-1] = parts[-1].removesuffix(".git")
+    if len(parts) == 1:
+        parts.insert(0, default_org)
+    return "/".join(parts[-2:]).casefold()
 
 
 # --------------------------------------------------------------------------- Azure DevOps
@@ -356,6 +371,41 @@ def select_repos(rows: list[dict], args: argparse.Namespace) -> list[dict]:
             or f"{r['ado_project']}/{r['ado_repo']}".lower() in wanted]
 
 
+@dataclass
+class RepoSelection:
+    """Configuration and the full/selected repo rows shared by step runners."""
+
+    cfg: Config
+    all_rows: list[dict]
+    selected: list[dict]
+
+
+def load_repo_selection(args: argparse.Namespace) -> RepoSelection:
+    cfg = load_config(args.env_file)
+    all_rows = load_repos(cfg.repos_csv)
+    return RepoSelection(cfg, all_rows, select_repos(all_rows, args))
+
+
+@dataclass
+class MigrationContext(RepoSelection):
+    """Repo selection plus API clients used by a migration step."""
+
+    ado: AdoClient
+    gh: GhClient | None
+
+
+def load_migration_context(args: argparse.Namespace, *, include_github: bool = True,
+                           gh_dry_run: bool | None = None) -> MigrationContext:
+    selection = load_repo_selection(args)
+    ado = AdoClient(selection.cfg.ado_org_url, selection.cfg.ado_pat)
+    gh = None
+    if include_github:
+        dry_run = getattr(args, "dry_run", False) if gh_dry_run is None else gh_dry_run
+        gh = GhClient(selection.cfg.gh_api_url, selection.cfg.gh_org, selection.cfg.gh_token,
+                      dry_run=dry_run)
+    return MigrationContext(selection.cfg, selection.all_rows, selection.selected, ado, gh)
+
+
 class RepoIndex:
     """Maps ADO repos (by id or project/name) to GitHub repo names from repos.csv."""
 
@@ -436,3 +486,40 @@ def is_placeholder(value) -> bool:
 def is_split_entry(entry) -> bool:
     """secrets.json entry format: {"variables": {...}, "secrets": {...}} per group/pipeline."""
     return isinstance(entry, dict) and bool(entry) and set(entry) <= {"variables", "secrets"}
+
+
+def split_secret_entry(entry) -> dict[str, dict]:
+    """Normalize a secrets.json group/pipeline entry to the variables/secrets format."""
+    if is_split_entry(entry):
+        return {"variables": dict(entry.get("variables") or {}),
+                "secrets": dict(entry.get("secrets") or {})}
+    return {"variables": {}, "secrets": dict(entry or {})}
+
+
+def placeholder_secret_entries(data: dict) -> list[tuple[str, str, str]]:
+    """Return (section, entry key, variable name) tuples for secrets still needing a value."""
+    missing = []
+    for section in ("variableGroups", "pipelines"):
+        for key, entry in (data.get(section) or {}).items():
+            for name, value in split_secret_entry(entry)["secrets"].items():
+                if is_placeholder(value):
+                    missing.append((section, key, name))
+    return missing
+
+
+def read_json_file(path: str, label: str = "") -> dict:
+    """Read a JSON object; absent or empty optional files resolve to an empty object."""
+    if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
+        if label:
+            log.info("No %s found at '%s', continuing without it", label, path)
+        return {}
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    return json.loads(text) if text.strip() else {}
+
+
+def write_json_file(path: str, data: dict) -> None:
+    """Write formatted UTF-8 JSON with a final newline."""
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")

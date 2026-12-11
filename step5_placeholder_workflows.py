@@ -46,8 +46,8 @@ import sys
 from urllib.parse import quote
 
 from common import (AdoClient, ApiError, GhClient, RepoIndex, _check, base_parser, gh_name,
-                    is_split_entry, load_config, load_repos, log, select_repos, setup_logging,
-                    slugify, write_report)
+                    is_split_entry, load_migration_context, log, read_json_file,
+                    setup_logging, slugify, write_report)
 
 # archetype -> file in GOLDEN_PATH_REPO/.github/workflows/
 GOLDEN_PATHS = {"nuget": "nuget.yml", "dotnet-ci": "dotnet-ci.yml", "container": "container.yml"}
@@ -62,14 +62,6 @@ PR_BRANCH = "migratie/golden-path"
 
 
 # --------------------------------------------------------------------------- variables
-
-def load_secrets_file() -> dict:
-    path = os.getenv("SECRETS_FILE") or "secrets.json"
-    if not os.path.exists(path) or os.path.getsize(path) == 0:
-        return {}
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
-
 
 def used_variables(project: str, d: dict, groups: dict[int, dict],
                    authorized: dict[int, set[int]], secrets_file: dict) -> dict[str, bool]:
@@ -304,12 +296,12 @@ def main() -> int:
                         help="commit golden-path workflows to the default branch, no pull request")
     args = parser.parse_args()
     setup_logging()
-    cfg = load_config(args.env_file)
-    ado = AdoClient(cfg.ado_org_url, cfg.ado_pat)
-    gh = GhClient(cfg.gh_api_url, cfg.gh_org, cfg.gh_token, args.dry_run)
-    selected = select_repos(load_repos(cfg.repos_csv), args)
+    context = load_migration_context(args)
+    cfg, ado, gh = context.cfg, context.ado, context.gh
+    assert gh is not None
+    selected = context.selected
     index = RepoIndex(selected)
-    secrets_file = load_secrets_file()
+    secrets_file = read_json_file(os.getenv("SECRETS_FILE") or "secrets.json")
     os.makedirs("logs", exist_ok=True)
 
     templates_repo = os.getenv("GOLDEN_PATH_REPO") or "pipeline-templates"

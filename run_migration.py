@@ -1,10 +1,10 @@
-"""Run the whole ADO -> GitHub migration (steps 1-6) for a wave, with a pause to fill in secrets.
-Azure DevOps is only read, never changed.
+"""Run the ADO -> GitHub migration (steps 1-7) for a wave, with a pause to fill in secrets.
+Step 7 creates Azure Pipelines in each repo's source project for migrated GitHub repos.
 
     python run_migration.py --wave 1                  # all steps
     python run_migration.py --wave 1 --steps 3-5      # only steps 3, 4 and 5
     python run_migration.py --wave 1 --steps 2,4,6    # selected steps
-    python run_migration.py --wave 1 --dry-run        # change nothing (steps 2, 4, 5 dry-run)
+    python run_migration.py --wave 1 --dry-run        # preview steps 2, 4, 5 and 7
 
 Pauses:
   after step 1  if the selection matches no repos (edit 'wave' in repos.csv, type continue)
@@ -23,8 +23,9 @@ import shutil
 import subprocess
 import sys
 
-from common import (SECRET_PLACEHOLDER, AdoClient, GhClient, load_config, load_repos,
-                    select_repos)
+from common import (SECRET_PLACEHOLDER, load_config, load_migration_context,
+                    load_repo_selection, placeholder_secret_entries, read_json_file,
+                    split_secret_entry, write_json_file)
 
 STEPS = {
     1: ("Inventory", "step1_inventory.py"),
@@ -33,8 +34,9 @@ STEPS = {
     4: ("Migrate variables & secrets", "step4_migrate_variables.py"),
     5: ("Placeholder workflows", "step5_placeholder_workflows.py"),
     6: ("Validate", "step6_validate.py"),
+    7: ("Create Azure Pipelines for GitHub repos", "step7_create_ado_pipelines.py"),
 }
-DRY_RUN_STEPS = {2, 4, 5}
+DRY_RUN_STEPS = {2, 4, 5, 7}
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -46,7 +48,7 @@ def parse_steps(text: str) -> list[int]:
         lo, _, hi = part.partition("-")
         steps.update(range(int(lo), int(hi or lo) + 1))
     if not steps or not steps <= set(STEPS):
-        raise SystemExit(f"--steps must use step numbers 1-6, got '{text}'")
+        raise SystemExit(f"--steps must use step numbers 1-7, got '{text}'")
     return sorted(steps)
 
 
@@ -84,9 +86,8 @@ def run_step(n: int, args, extra: list[str]) -> int:
 
 
 def selected_repos(args) -> list[dict]:
-    cfg = load_config(args.env_file)
     try:
-        return select_repos(load_repos(cfg.repos_csv), args)
+        return load_repo_selection(args).selected
     except SystemExit:
         return []
 
@@ -96,15 +97,14 @@ def missing_secrets(args) -> list[tuple[str, str, str]]:
     The file is re-read on every call."""
     from step4_migrate_variables import build_plan, plan_config
 
-    cfg = load_config(args.env_file)
-    rows = load_repos(cfg.repos_csv)
     logger = logging.getLogger("ado2gh")
     level = logger.level
     logger.setLevel(logging.WARNING)  # keep the plan quiet; we only need the missing secrets
     try:
-        plan = build_plan(AdoClient(cfg.ado_org_url, cfg.ado_pat),
-                          GhClient(cfg.gh_api_url, cfg.gh_org, cfg.gh_token, dry_run=True),
-                          plan_config(cfg), rows, select_repos(rows, args))
+        context = load_migration_context(args, gh_dry_run=True)
+        assert context.gh is not None
+        plan = build_plan(context.ado, context.gh, plan_config(context.cfg),
+                          context.all_rows, context.selected)
     finally:
         logger.setLevel(level)
     section = {"group": "variableGroups", "pipeline": "pipelines"}
@@ -115,30 +115,22 @@ def missing_secrets(args) -> list[tuple[str, str, str]]:
 
 def write_placeholders(path: str, missing: list[tuple[str, str, str]]) -> int:
     """Make sure every missing secret is in secrets.json with the placeholder value."""
-    from common import SECRET_PLACEHOLDER
-    from step3_generate_secrets import to_split
-    data = {}
-    if os.path.exists(path) and os.path.getsize(path) > 0:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
+    data = read_json_file(path)
     added = 0
     for section, key, name in missing:
         entries = data.setdefault(section, {})
-        entry = to_split(entries.get(key))
+        entry = split_secret_entry(entries.get(key))
         if name not in entry["secrets"] and name not in entry["variables"]:
             entry["secrets"][name] = SECRET_PLACEHOLDER
             added += 1
         entries[key] = entry
     if added:
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-            f.write("\n")
+        write_json_file(path, data)
     return added
 
 
 def placeholder_lines(path: str) -> list[str]:
     """'line N: NAME' for every placeholder in the file, to find them quickly in an editor."""
-    from common import SECRET_PLACEHOLDER
     if not os.path.exists(path):
         return []
     with open(path, encoding="utf-8") as f:
@@ -159,15 +151,8 @@ def open_in_editor(path: str) -> None:
 
 def placeholders_in_file(path: str) -> list[str]:
     """Every entry in secrets.json that still has the placeholder value."""
-    from common import SECRET_PLACEHOLDER
-    if not os.path.exists(path) or os.path.getsize(path) == 0:
-        return []
-    with open(path, encoding="utf-8") as f:
-        data = json.load(f)
     return [f"{key} -> {name}"
-            for section in ("variableGroups", "pipelines")
-            for key, entry in (data.get(section) or {}).items() if isinstance(entry, dict)
-            for name, value in (entry.get("secrets") or {}).items() if value == SECRET_PLACEHOLDER]
+            for _, key, name in placeholder_secret_entries(read_json_file(path))]
 
 
 def secrets_pause(args) -> list[str]:
@@ -227,7 +212,7 @@ def secrets_pause(args) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--steps", default="1-6", help="steps to run, e.g. 1-6 (default), 3-5, 2,4,6")
+    parser.add_argument("--steps", default="1-7", help="steps to run, e.g. 1-7 (default), 3-5, 2,4,7")
     parser.add_argument("--wave", action="append", default=[], help="wave(s) from repos.csv")
     parser.add_argument("--repo", action="append", default=[], help="repo or project/repo")
     parser.add_argument("--all", action="store_true", help="every repo in repos.csv")

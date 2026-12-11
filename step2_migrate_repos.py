@@ -14,8 +14,8 @@ from __future__ import annotations
 import os
 import sys
 
-from common import (GhClient, base_parser, load_config, load_repos, log, run_ado2gh,
-                    select_repos, setup_logging, write_report)
+from common import (base_parser, load_migration_context, log, run_ado2gh, setup_logging,
+                    write_report)
 
 
 def main() -> int:
@@ -23,19 +23,24 @@ def main() -> int:
     parser.add_argument("--report", default="step2_report.csv")
     args = parser.parse_args()
     setup_logging()
-    cfg = load_config(args.env_file)
-    gh = GhClient(cfg.gh_api_url, cfg.gh_org, cfg.gh_token, args.dry_run)
-    rows = select_repos(load_repos(cfg.repos_csv), args)
+    context = load_migration_context(args)
+    cfg, gh, rows = context.cfg, context.gh, context.selected
+    assert gh is not None
     os.makedirs("logs", exist_ok=True)
 
     report, failures = [], 0
     for r in rows:
         name = f"{r['ado_project']}/{r['ado_repo']} -> {cfg.gh_org}/{r['gh_repo']}"
-        cmd = ["migrate-repo", "--ado-org", cfg.ado_org, "--ado-team-project", r["ado_project"],
-               "--ado-repo", r["ado_repo"], "--github-org", cfg.gh_org,
-               "--github-repo", r["gh_repo"],
-               "--target-repo-visibility", r["gh_visibility"] or "private",
-               "--target-api-url", cfg.gh_api_url]
+        cmd = [
+            "migrate-repo",
+            "--ado-org", cfg.ado_org,
+            "--ado-team-project", r["ado_project"],
+            "--ado-repo", r["ado_repo"],
+            "--github-org", cfg.gh_org,
+            "--github-repo", r["gh_repo"],
+            "--target-repo-visibility", r["gh_visibility"] or "private",
+            "--target-api-url", cfg.gh_api_url,
+        ]
         if gh.repo(r["gh_repo"]) is not None:
             status, detail = "skipped", "GitHub repo already exists"
         elif str(r["size_bytes"]) == "0" and not r["ado_default_branch"]:
