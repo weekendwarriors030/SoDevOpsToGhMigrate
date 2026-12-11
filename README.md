@@ -98,6 +98,8 @@ All steps use this file to map ADO repos and pipelines to GitHub repos.
 
 **Step 2 (GEI)** skips repos that already exist in GitHub, and empty ADO repos. Each repo's GEI log is saved in `logs/step2_<repo>.log`. Tokens are passed through the environment, never on the command line. You must be an org owner or have the migrator role.
 
+Use `--repo-suffix` to append a suffix to the GitHub target name for a step 2 run, for example `python step2_migrate_repos.py --wave 1 --repo-suffix=-test`. Step 2 checks and reports the suffixed name. This option does not edit `repos.csv`; update its `gh_repo` values to the new names before running later steps.
+
 **Step 3 (`secrets.json`)** exports the pipelines of the selected repos and the variable groups of their projects. Each `Project/Group` and `Project/Pipeline` gets two blocks (see `secrets.example.json`):
 - `variables`: plain ADO variables with their real value.
 - `secrets`: ADO secrets with the value `<SECRET - enter value manually>`. The ADO API never returns secret values, and that includes Key Vault-linked groups.

@@ -222,6 +222,7 @@ def main() -> int:
     parser.add_argument("--no-open", action="store_true",
                         help="don't open secrets.json in an editor at the secrets pause")
     parser.add_argument("--env-file", default=".env")
+    parser.add_argument("--repo-suffix", default="")
     args = parser.parse_args()
     os.chdir(HERE)
     steps = parse_steps(args.steps)
@@ -240,6 +241,8 @@ def main() -> int:
                       "(or fix --repo), save, then type 'continue'.")
                 if ask("Ready?", ("continue", "abort")) == "abort":
                     raise SystemExit("Aborted by user.")
+        if n == 2 and args.repo_suffix:
+            extra = ["--repo-suffix", args.repo_suffix]
         if n == 4:
             extra = secrets_pause(args)
         if n == 5 and not args.no_trigger:

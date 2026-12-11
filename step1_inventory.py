@@ -57,7 +57,7 @@ def main() -> int:
             rows.append({
                 "wave": old.get("wave", ""),
                 "ado_project": project,
-                "ado_repo": r["name"],
+                "ado_repo": r["name"], # + args.repo_suffix,
                 "gh_repo": old.get("gh_repo") or gh_repo_name(r["name"]),
                 "gh_visibility": old.get("gh_visibility") or "private",
                 "ado_repo_id": r["id"],
