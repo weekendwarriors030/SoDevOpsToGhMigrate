@@ -14,6 +14,7 @@ Usage:
 from __future__ import annotations
 
 import sys
+from xmlrpc import server
 
 from common import (RepoIndex, base_parser, load_migration_context, log, setup_logging,
                     write_report)
