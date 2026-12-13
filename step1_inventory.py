@@ -1,6 +1,7 @@
 """Step 1 - Inventory: list every ADO repo and pipeline.
 
 Writes:
+  logs/inventory-*/  CSV reports from gh ado2gh inventory-report.
   repos.csv      one row per ADO repo. Edit the 'wave', 'gh_repo' and 'gh_visibility' columns
                  to plan the migration. Re-running keeps your edits and adds new repos.
   pipelines.csv  one row per ADO pipeline (informational).
@@ -14,10 +15,32 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from collections import Counter
 
-from common import (AdoClient, GhClient, base_parser, gh_repo_name, load_config,
-                    load_repos, log, save_repos, setup_logging, write_report)
+from common import (AdoClient, Config, GhClient, base_parser, gh_repo_name, load_config,
+                    load_repos, log, run_ado2gh, save_repos, setup_logging, write_report)
+
+
+def run_inventory_report(cfg: Config, projects: list[str]) -> int:
+    os.makedirs("logs", exist_ok=True)
+    report_dir = tempfile.mkdtemp(prefix="inventory-", dir="logs")
+    scopes = list(dict.fromkeys(projects)) or [None]
+    for i, project in enumerate(scopes, start=1):
+        cwd = os.path.join(report_dir, str(i)) if len(scopes) > 1 else report_dir
+        cmd = ["inventory-report", "--ado-org", cfg.ado_org]
+        if project is not None:
+            cmd += ["--ado-team-project", project]
+        log.info("Running gh ado2gh inventory-report for %s in %s", project or cfg.ado_org, cwd)
+        result = run_ado2gh(cfg, cmd, cwd=cwd)
+        log_path = os.path.join(cwd, "inventory-report.log")
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write(result.stdout + result.stderr)
+        if result.returncode != 0:
+            log.error("gh ado2gh inventory-report failed (exit code %d). See %s",
+                      result.returncode, log_path)
+            return result.returncode
+    return 0
 
 
 def main() -> int:
@@ -27,6 +50,9 @@ def main() -> int:
     args = parser.parse_args()
     setup_logging()
     cfg = load_config(args.env_file)
+    code = run_inventory_report(cfg, args.project)
+    if code != 0:
+        return code
     ado = AdoClient(cfg.ado_org_url, cfg.ado_pat)
     gh = GhClient(cfg.gh_api_url, cfg.gh_org, cfg.gh_token)
 

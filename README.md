@@ -6,7 +6,7 @@ Seven separate runners manage the migration, **wave by wave**. Steps 1-6 read Az
 
 | Step | Runner | What it does |
 |---|---|---|
-| 1 | `step1_inventory.py` | Lists every ADO repo and pipeline into **`repos.csv`** (the migration plan) and `pipelines.csv` |
+| 1 | `step1_inventory.py` | Runs `gh ado2gh inventory-report` and writes **`repos.csv`** (the migration plan) and `pipelines.csv` |
 | 2 | `step2_migrate_repos.py` | Migrates the git repos with **GEI** (`gh ado2gh migrate-repo`) |
 | 3 | `step3_generate_secrets.py` | Exports all variable groups and pipeline variables, with their values, into **`secrets.json`**; secrets get a placeholder |
 | 4 | `step4_migrate_variables.py` | Creates the GitHub variables, secrets and environments |
@@ -42,7 +42,7 @@ The individual step runners below still work on their own.
 ```powershell
 python -m venv .venv; .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-winget install GitHub.cli                 # needed for step 2
+winget install GitHub.cli                 # needed for steps 1 and 2
 gh extension install github/gh-ado2gh
 # fill in .env (template: .env.example)
 copy mapping.example.json mapping.json    # optional, see "Variable routing"
@@ -84,6 +84,7 @@ Instead of `--wave N` you can select repos with `--repo name` or `--repo project
 ## repos.csv (the migration plan)
 
 Step 1 creates it and you edit it. Re-running step 1 keeps your edits and adds new repos.
+The CSVs from `gh ado2gh inventory-report` are saved under `logs/inventory-*` for each run.
 
 | Column | Meaning |
 |---|---|

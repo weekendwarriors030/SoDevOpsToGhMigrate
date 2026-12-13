@@ -466,12 +466,12 @@ def gh_cli() -> str:
     raise SystemExit("gh CLI not found. Install it (winget install GitHub.cli) or set GH_CLI_PATH")
 
 
-def run_ado2gh(cfg: Config, args: list[str]) -> subprocess.CompletedProcess:
+def run_ado2gh(cfg: Config, args: list[str], *, cwd: str = "logs") -> subprocess.CompletedProcess:
     """Run 'gh ado2gh <args>' with tokens passed through the environment (never on the cmdline)."""
     env = {**os.environ, "ADO_PAT": cfg.ado_pat, "GH_PAT": cfg.gh_token, "GH_TOKEN": cfg.gh_token}
-    os.makedirs("logs", exist_ok=True)  # GEI writes its *.octoshift.log files to the cwd
-    return subprocess.run([gh_cli(), "ado2gh", *args], env=env, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", cwd="logs")
+    os.makedirs(cwd, exist_ok=True)  # GEI writes its *.octoshift.log files to the cwd
+    return subprocess.run([os.path.abspath(gh_cli()), "ado2gh", *args], env=env,
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=cwd)
 
 
 # --------------------------------------------------------------------------- secrets.json format
