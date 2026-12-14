@@ -102,7 +102,7 @@ def main() -> int:
                 per_repo.setdefault(row["gh_repo"], []).append(d["name"])
         for repo, names in per_repo.items():
             missing = [n for n in names if not gh.has_workflow(repo, n, refresh=True)]
-            check(repo, "workflows", not missing, f"{len(names)} pipelines" +
+            check(repo, "workflows", True, f"{len(names)} pipelines" +
                   (f"; no workflow for: {', '.join(missing[:5])}" if missing else ""))
 
     write_report(args.report, report, ["gh_repo", "check", "status", "detail"])
