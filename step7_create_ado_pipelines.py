@@ -45,6 +45,8 @@ def existing_github_pipelines(ado: AdoClient, project: str, gh_org: str) -> dict
 def main() -> int:
     parser = base_parser(__doc__)
     parser.add_argument("--service-connection-id", help="GitHub service connection ID")
+    parser.add_argument("--repo-suffix", default="",
+                        help="append this suffix to each GitHub repo name for this step")
     parser.add_argument("--branch", help="branch to build (default: ADO_PIPELINE_BRANCH or master)")
     parser.add_argument("--yaml-path", help="force this pipeline YAML path for every selected repo")
     parser.add_argument("--report", default="step7_report.csv")
@@ -80,7 +82,7 @@ def main() -> int:
     report = []
     failures = 0
     for row in selected:
-        repo = row["gh_repo"]
+        repo = row["gh_repo"] + args.repo_suffix
         project = row["ado_project"]
         key = f"{cfg.gh_org}/{repo}".casefold()
         existing = by_project[project].get(key, [])
