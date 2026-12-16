@@ -144,12 +144,14 @@ With `--trigger`, each placeholder runs once (it only echoes a message), so it s
 - every pipeline has a workflow.
 
 **Step 7 (Azure Pipelines)** gets the existing build definitions once per ADO project and
-indexes GitHub-backed pipelines by repository. It skips a repo if its source project already
-has a pipeline connected to it; otherwise it runs `az pipelines create` with the configured
-service connection, branch, and YAML path. Azure Pipelines usually uses `azure-pipelines.yml`
-at the repo root. Set `ADO_PIPELINE_YAML_PATH` when the YAML lives elsewhere. The first
-pipeline creation can queue a run, so make sure its referenced variable groups and other
-protected resources are present and authorized.
+skips a repo if its source project already has a pipeline connected to the GitHub repo. With
+`OVERWRITE_PIPELINE=true` (the default), it runs `az pipelines create` with the configured
+service connection, branch, and YAML path. With `OVERWRITE_PIPELINE=false`, it clones each
+matching TfsGit pipeline, points the clone at the migrated GitHub repo, and copies the source
+pipeline's variable-group permissions. The source pipeline remains in place. An explicit
+`--yaml-path` overrides the cloned definition's YAML path; otherwise the source path is kept.
+The first pipeline creation can queue a run, so make sure its referenced variable groups and
+other protected resources are present and authorized.
 
 ## Not migrated
 Cutover (disabling pipelines, locking source repos) is deliberately left out.
