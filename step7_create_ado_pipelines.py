@@ -9,7 +9,8 @@ Configuration:
   ADO_PIPELINE_BRANCH               branch to build (default: master)
   ADO_PIPELINE_YAML_PATH            path to the pipeline YAML file (default: azure-pipelines.yml)
   OVERWRITE_PIPELINE                true creates a fresh pipeline; false clones each source TfsGit
-                                    pipeline to GitHub and copies its variable-group permissions
+                                    pipeline to GitHub and copies variable-group and environment
+                                    pipeline permissions
 
 Usage:
     python step7_create_ado_pipelines.py --wave 1 --dry-run
@@ -78,9 +79,10 @@ def variable_groups(definition: dict) -> list[dict]:
     return list(groups.values())
 
 
-def pipeline_permissions(ado: AdoClient, project: str, group_id: int) -> dict:
+def pipeline_permissions(ado: AdoClient, project: str, resource_type: str,
+                         resource_id: int) -> dict:
     url = (f"{ado.base}/{quote(project)}/_apis/pipelines/pipelinePermissions/"
-           f"variablegroup/{group_id}")
+           f"{resource_type}/{resource_id}")
     response = _check(_request(ado.s, "GET", url,
                                params={"api-version": PERMISSIONS_API_VERSION}))
     return response.json()
@@ -91,7 +93,7 @@ def project_variable_group_permissions(ado: AdoClient, project: str) -> dict[str
     result = {}
     for group in ado.variable_groups(project):
         group_id = int(group["id"])
-        permissions = pipeline_permissions(ado, project, group_id)
+        permissions = pipeline_permissions(ado, project, "variablegroup", group_id)
         result[str(group_id)] = {
             "id": group_id,
             "name": group.get("name", str(group_id)),
@@ -105,11 +107,11 @@ def project_variable_group_permissions(ado: AdoClient, project: str) -> dict[str
     return result
 
 
-def add_pipeline_permission(ado: AdoClient, project: str, group_id: int,
-                            pipeline_ids: list[int]) -> None:
-    """Authorize cloned pipelines without replacing existing group grants."""
+def add_pipeline_permission(ado: AdoClient, project: str, resource_type: str,
+                            resource_id: int, pipeline_ids: list[int]) -> None:
+    """Authorize cloned pipelines without replacing existing resource grants."""
     url = (f"{ado.base}/{quote(project)}/_apis/pipelines/pipelinePermissions/"
-           f"variablegroup/{group_id}")
+           f"{resource_type}/{resource_id}")
     response = _request(
         ado.s,
         "PATCH",
@@ -169,7 +171,7 @@ def clone_groups_for_source(ado: AdoClient, project: str, source: dict, source_i
     for reference in variable_groups(source):
         key = str(reference["id"])
         if key not in permissions:
-            detail = pipeline_permissions(ado, project, reference["id"])
+            detail = pipeline_permissions(ado, project, "variablegroup", reference["id"])
             permissions[key] = {
                 **reference,
                 "all_pipelines": bool((detail.get("allPipelines") or {}).get("authorized")),
@@ -202,6 +204,48 @@ def github_web_base(api_url: str) -> str:
     if base == "https://api.github.com":
         return "https://github.com"
     return base
+
+
+def copy_environment_permissions(ado: AdoClient, project: str,
+                                 source_clones: dict[int, list[int]]) -> dict[int, list[str]]:
+    """Copy source pipeline authorization to its clones for each existing ADO environment.
+
+    Returns errors keyed by clone pipeline ID. Environment approvals and checks stay attached
+    to the environment; this copies only its pipeline permission grants.
+    """
+    environments = ado._paged(
+        f"{ado.base}/{quote(project)}/_apis/distributedtask/environments",
+        {"api-version": API_VERSION, "$top": 100},
+    )
+    failures: dict[int, list[str]] = {}
+    for environment in environments:
+        environment_id = int(environment["id"])
+        permission = pipeline_permissions(ado, project, "environment", environment_id)
+        if (permission.get("allPipelines") or {}).get("authorized"):
+            continue
+        authorized_sources = {
+            int(item["id"])
+            for item in permission.get("pipelines", [])
+            if item.get("authorized")
+        }
+        clone_ids = sorted({clone_id
+                            for source_id, clones in source_clones.items()
+                            if source_id in authorized_sources
+                            for clone_id in clones})
+        if not clone_ids:
+            continue
+        try:
+            add_pipeline_permission(ado, project, "environment", environment_id, clone_ids)
+            log.info("Authorized %d cloned pipeline(s) for environment %s (#%s)",
+                     len(clone_ids), environment.get("name", environment_id), environment_id)
+        except ApiError as exc:
+            message = (f"Environment {environment.get('name', environment_id)} "
+                       f"(#{environment_id}) permission failed: {exc}")
+            for clone_id in clone_ids:
+                failures.setdefault(clone_id, []).append(message)
+            log.error("Could not authorize cloned pipeline(s) for environment %s (#%s): %s",
+                      environment.get("name", environment_id), environment_id, exc)
+    return failures
 
 
 def main() -> int:
@@ -246,6 +290,7 @@ def main() -> int:
     }
     report = []
     clone_ids_by_group: dict[tuple[str, int], list[int]] = {}
+    clone_ids_by_source: dict[str, dict[int, list[int]]] = {}
     clone_rows: dict[int, int] = {}
     for row in selected:
         repo = row["gh_repo"] + args.repo_suffix
@@ -347,6 +392,7 @@ def main() -> int:
                 clone_names.append(clone_name)
                 clone_ids.append(clone_id)
                 clone_rows[clone_id] = report_index
+                clone_ids_by_source.setdefault(project, {}).setdefault(source_id, []).append(clone_id)
                 by_project[project].setdefault(key, []).append(
                     {"id": clone_id, "name": clone_name})
                 for group in groups:
@@ -373,7 +419,7 @@ def main() -> int:
         }
         for (project, group_id), pipeline_ids in clone_ids_by_group.items():
             try:
-                add_pipeline_permission(ado, project, group_id, pipeline_ids)
+                add_pipeline_permission(ado, project, "variablegroup", group_id, pipeline_ids)
                 log.info("Authorized %d cloned pipeline(s) for variable group %s (#%s)",
                          len(pipeline_ids), group_names.get((project, group_id), str(group_id)),
                          group_id)
@@ -387,6 +433,24 @@ def main() -> int:
                     previous = report[row_index]["detail"]
                     message = f"Variable group {name} (#{group_id}) permission failed: {exc}"
                     report[row_index]["detail"] = f"{previous}; {message}" if previous else message
+    if not overwrite_pipeline and not args.dry_run:
+        for project, source_clones in clone_ids_by_source.items():
+            try:
+                environment_failures = copy_environment_permissions(ado, project, source_clones)
+            except ApiError as exc:
+                log.error("Could not inspect environment permissions in project %s: %s", project, exc)
+                environment_failures = {
+                    clone_id: [f"Could not inspect environment permissions: {exc}"]
+                    for clones in source_clones.values()
+                    for clone_id in clones
+                }
+            for clone_id, messages in environment_failures.items():
+                row_index = clone_rows[clone_id]
+                report[row_index]["status"] = "failed"
+                previous = report[row_index]["detail"]
+                message = "; ".join(messages)
+                report[row_index]["detail"] = f"{previous}; {message}" if previous else message
+
     write_report(args.report, report,
                  ["ado_project", "gh_repo", "pipeline_name", "pipeline_id", "status", "detail"])
     failures = sum(item["status"] == "failed" for item in report)

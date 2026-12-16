@@ -148,8 +148,9 @@ skips a repo if its source project already has a pipeline connected to the GitHu
 `OVERWRITE_PIPELINE=true` (the default), it runs `az pipelines create` with the configured
 service connection, branch, and YAML path. With `OVERWRITE_PIPELINE=false`, it clones each
 matching TfsGit pipeline, points the clone at the migrated GitHub repo, and copies the source
-pipeline's variable-group permissions. The source pipeline remains in place. An explicit
-`--yaml-path` overrides the cloned definition's YAML path; otherwise the source path is kept.
+pipeline's variable-group and environment pipeline permissions. Environment approvals and
+checks remain attached to the existing environments. The source pipeline remains in place.
+An explicit `--yaml-path` overrides the cloned definition's YAML path; otherwise the source path is kept.
 The first pipeline creation can queue a run, so make sure its referenced variable groups and
 other protected resources are present and authorized.
 
