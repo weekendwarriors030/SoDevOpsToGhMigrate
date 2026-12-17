@@ -13,7 +13,10 @@ Usage:
 
 from __future__ import annotations
 
-from common import MigrationContext, RepoIndex, log, write_report
+from ..cli_helpers import write_report
+from ..logging_config import log
+from ..migration_context import MigrationContext
+from ..repo_index import RepoIndex
 from .migrate_variables import build_plan, plan_config
 
 
@@ -95,7 +98,7 @@ def run(args, context: MigrationContext) -> int:
             check(repo, "workflows", True, f"{len(names)} pipelines" +
                   (f"; no workflow for: {', '.join(missing[:5])}" if missing else ""))
 
-    write_report(args.report or "step6_report.csv", report, ["gh_repo", "check", "status", "detail"])
+    write_report(args.report or "step8_report.csv", report, ["gh_repo", "check", "status", "detail"])
     failed = sum(1 for r in report if r["status"] == "FAIL")
     log.info("Done: %d checks, %d failed", len(report), failed)
     return 1 if failed else 0

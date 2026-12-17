@@ -18,8 +18,13 @@ import os
 import tempfile
 from collections import Counter
 
-from common import (ApiError, Config, MigrationContext, github_team_role, gh_repo_name,
-                    load_repos, log, run_ado2gh, save_repos, write_report)
+from ..cli_helpers import run_ado2gh, write_report
+from ..config import Config
+from ..http import ApiError
+from ..logging_config import log
+from ..migration_context import MigrationContext
+from ..naming import github_repo_target, github_team_role, gh_repo_name
+from ..repositories import load_repos, save_repos
 
 
 def run_inventory_report(cfg: Config, projects: list[str]) -> int:
@@ -90,14 +95,15 @@ def run(args, context: MigrationContext) -> int:
     rows.extend(existing.values())
 
     # Flag problems that would break later steps
-    counts = Counter(r["gh_repo"].lower() for r in rows)
-    for r in rows:
+    targets = [github_repo_target(row, cfg.gh_repo_project_prefix, args.repo_suffix) for row in rows]
+    counts = Counter(target.casefold() for target in targets)
+    for r, target in zip(rows, targets):
         flags = [f for f in r["notes"].split("; ") if f and not f.startswith("CHECK:")]
-        if counts[r["gh_repo"].lower()] > 1:
+        if counts[target.casefold()] > 1:
             flags.append("CHECK: duplicate gh_repo name, rename one")
         if str(r["size_bytes"]) == "0" and not r["ado_default_branch"]:
             flags.append("CHECK: empty repo, GEI can't migrate it")
-        if gh.repo(r["gh_repo"]) is not None:
+        if target and gh.repo(target) is not None:
             flags.append("CHECK: GitHub repo already exists")
         r["notes"] = "; ".join(flags)
 

@@ -44,8 +44,15 @@ import os
 import re
 from urllib.parse import quote
 
-from common import (AdoClient, ApiError, GhClient, MigrationContext, RepoIndex, _check, gh_name,
-                    is_split_entry, log, read_json_file, slugify, write_report)
+from ..ado_client import AdoClient
+from ..cli_helpers import write_report
+from ..github_client import GhClient
+from ..http import ApiError, _check
+from ..logging_config import log
+from ..migration_context import MigrationContext
+from ..naming import gh_name, slugify
+from ..repo_index import RepoIndex
+from ..secret_files import is_split_entry, read_json_file
 
 # archetype -> file in GOLDEN_PATH_REPO/.github/workflows/
 GOLDEN_PATHS = {"nuget": "nuget.yml", "dotnet-ci": "dotnet-ci.yml", "container": "container.yml"}

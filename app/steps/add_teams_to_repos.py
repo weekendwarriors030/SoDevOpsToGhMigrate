@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from collections import Counter
 
-from common import ApiError, MigrationContext, github_team_role, log, run_ado2gh, write_report
+from ..cli_helpers import run_ado2gh, write_report
+from ..http import ApiError
+from ..logging_config import log
+from ..migration_context import MigrationContext
+from ..naming import github_team_role
 
 REPORT_FIELDS = ["team_slug", "team_name", "role", "ado_project", "ado_repo", "gh_repo",
                  "status", "detail"]

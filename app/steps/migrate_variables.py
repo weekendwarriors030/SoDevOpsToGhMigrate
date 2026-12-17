@@ -22,12 +22,20 @@ import logging
 import os
 import shutil
 import subprocess
+from collections import defaultdict
 from dataclasses import dataclass, field
 
-from common import (SECRET_PLACEHOLDER, AdoClient, ApiError, GhClient, MigrationContext,
-                    RepoIndex, ask, banner, gh_name, is_placeholder, is_split_entry, log,
-                    placeholder_secret_entries, read_json_file, split_secret_entry,
-                    write_json_file, write_report)
+from ..ado_client import AdoClient
+from ..cli_helpers import ask, banner, write_report
+from ..github_client import GhClient
+from ..http import ApiError
+from ..logging_config import log
+from ..migration_context import MigrationContext
+from ..naming import gh_name
+from ..repo_index import RepoIndex
+from ..secret_files import (SECRET_PLACEHOLDER, is_placeholder, is_split_entry,
+                            placeholder_secret_entries, read_json_file, split_secret_entry,
+                            write_json_file)
 
 VALID_TARGETS = {"repo", "environment", "org", "skip"}
 REPORT_FIELDS = ["source", "ado_variable", "target", "gh_name", "type", "status", "detail"]
@@ -279,12 +287,22 @@ def plan_config(context: MigrationContext, args) -> dict:
     if org_visibility not in ("all", "private", "selected"):
         raise SystemExit("GH_ORG_VARIABLE_VISIBILITY must be all, private or selected")
     mapping = read_json_file(cfg.setting("MAPPING_FILE", "mapping.json"), "mapping file")
-    if args.repo_suffix:
-        targets = {row["gh_repo"].removesuffix(args.repo_suffix): row["gh_repo"]
-                   for row in context.all_rows if row["gh_repo"]}
-        for group in mapping.get("variableGroups", {}).values():
-            if group.get("repos"):
-                group["repos"] = [targets.get(repo, repo) for repo in group["repos"]]
+    if cfg.gh_repo_project_prefix or args.repo_suffix:
+        targets_by_base = defaultdict(set)
+        for row in context.all_rows:
+            if row["gh_repo"]:
+                targets_by_base[row.get("gh_repo_base", row["gh_repo"])].add(row["gh_repo"])
+        for name, group in mapping.get("variableGroups", {}).items():
+            repos = group.get("repos")
+            if not repos:
+                continue
+            for i, repo in enumerate(repos):
+                targets = targets_by_base.get(repo)
+                if targets and len(targets) > 1:
+                    raise SystemExit(f"Repo {repo!r} in mapping group {name!r} is ambiguous. "
+                                     f"Use a full GitHub target name: {', '.join(sorted(targets))}")
+                if targets:
+                    repos[i] = next(iter(targets))
     return {
         "mapping": mapping,
         "secrets": read_json_file(args.secrets_file, "secrets file"),

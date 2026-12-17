@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import os
 
-from common import MigrationContext, log, run_ado2gh, write_report
+from ..cli_helpers import run_ado2gh, write_report
+from ..logging_config import log
+from ..migration_context import MigrationContext
 
 
 def run(args, context: MigrationContext) -> int:

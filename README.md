@@ -4,6 +4,8 @@ A toolchain that migrates repos, variables and secrets from Azure DevOps to GitH
 
 `run_migration.py` is the entry point for every migration step. Use `--steps` to run part of the migration and `--wave`, `--repo`, or `--all` to select repositories.
 
+Application code lives under `app/`. Azure DevOps and GitHub clients, configuration, repository helpers, and migration steps are in separate modules.
+
 | Step | What it does |
 |---|---|
 | 1 | Runs `gh ado2gh inventory-report` and writes `repos.csv`, `pipelines.csv`, and the GitHub team inventory (`team_repos.csv`). |
@@ -55,7 +57,7 @@ each repo's source ADO project. The branch defaults to `master`; the YAML path d
 if your repos use different values. The ADO PAT needs permission to create pipelines and use
 the shared GitHub service connection.
 
-Configure [team access](#step-8-team-access) in `repos.csv` before running step 8. The GitHub token needs to see the teams and administer the target repositories.
+Configure [team access](#step-7-team-access) in `repos.csv` before running step 7. The GitHub token needs to see the teams and administer the target repositories.
 
 ## Running a wave
 
@@ -64,10 +66,10 @@ python run_migration.py --steps 1
 # Fill in the wave and gh_teams columns in repos.csv.
 
 python run_migration.py --wave 1 --steps 2 --dry-run
-python run_migration.py --wave 1 --steps 2-7
-python run_migration.py --wave 1 --steps 8 --dry-run
-# Review step8_report.csv before applying.
-python run_migration.py --wave 1 --steps 8
+python run_migration.py --wave 1 --steps 2-6
+python run_migration.py --wave 1 --steps 7 --dry-run
+# Review step7_report.csv before applying.
+python run_migration.py --wave 1 --steps 7-8
 ```
 
 Instead of `--wave N` you can select repos with `--repo name` or `--repo project/name` (both repeatable), or `--all`.
@@ -80,7 +82,8 @@ The CSVs from `gh ado2gh inventory-report` are saved under `logs/inventory-*` fo
 | Column | Meaning |
 |---|---|
 | `wave` | Wave number or name you assign; empty means not planned yet |
-| `gh_repo` | GitHub repo name. Defaults to the ADO repo name, made GitHub-safe; you can rename it |
+| `ado_repo` | Original Azure Repos name used for repo selection and source pipeline lookup |
+| `gh_repo` | Base GitHub repo name. Defaults to the GitHub-safe ADO repo name and can be edited |
 | `gh_visibility` | `private` (default), `internal` or `public` |
 | `gh_teams` | GitHub team slugs to grant access to this repo, separated by semicolons. |
 | `notes` | `CHECK:` warnings, e.g. duplicate GitHub names, empty repos, or the repo already existing in GitHub |
@@ -91,7 +94,7 @@ All steps use this file to map ADO repos and pipelines to GitHub repos.
 
 **Step 2 (GEI)** skips repos that already exist in GitHub, and empty ADO repos. Each repo's GEI log is saved in `logs/step2_<repo>.log`. Tokens are passed through the environment, never on the command line. You must be an org owner or have the migrator role.
 
-Use `--repo-suffix` to append a suffix to the GitHub target names for the entire run. For example, `python run_migration.py --wave 1 --steps 2,6,7 --repo-suffix=-test` migrates the suffixed repos, creates their Azure Pipelines, and grants team access. The suffix is applied in memory, so use the same option when resuming the run.
+Set `GH_REPO_PROJECT_PREFIX=true` in `.env` to prefix every GitHub target with the GitHub-safe ADO project name. Use `--repo-suffix` to append a suffix to the GitHub target names for the run. For example, with the prefix enabled and `--repo-suffix=-test`, the `Billing Services` project's `api` target becomes `Billing-Services-api-test`. Use the same settings when resuming a run. Inventory checks the resolved targets and saves the editable base names in `repos.csv`.
 
 **Step 3 (`secrets.json`)** exports the pipelines of the selected repos and the variable groups of their projects. Each `Project/Group` and `Project/Pipeline` gets two blocks (see `secrets.example.json`):
 - `variables`: plain ADO variables with their real value.
@@ -133,8 +136,8 @@ With `--trigger`, each placeholder runs once (it only echoes a message), so it s
 skips a repo if its source project already has a pipeline connected to the GitHub repo. With
 `OVERWRITE_PIPELINE=true` (the default), it runs `az pipelines create` with the configured
 service connection, branch, and YAML path. With `OVERWRITE_PIPELINE=false`, it clones each
-matching TfsGit pipeline, points the clone at the migrated GitHub repo, and copies the source
-pipeline's variable-group and environment pipeline permissions. Environment approvals and
+matching TfsGit pipeline by the original ADO repo ID or name, points the clone at the resolved
+GitHub repo, and copies the source pipeline's variable-group and environment pipeline permissions. Environment approvals and
 checks remain attached to the existing environments. The source pipeline remains in place.
 An explicit `--yaml-path` overrides the cloned definition's YAML path; otherwise the source path is kept.
 The first pipeline creation can queue a run, so make sure its referenced variable groups and
@@ -156,7 +159,7 @@ python run_migration.py --steps 1
 
 This runs step 1 and refreshes `team_repos.csv` with one row per GitHub team and its role. Set `TEAM_REPO_MAP_CSV` or pass `--team-map` to choose a different export path.
 
-In `repos.csv`, enter the team slugs for each repo in `gh_teams`. For example, `payments; platform-star` grants two teams access to that repo. Team names containing `STAR` (case-insensitive) get `admin`. Other teams get `push` for read and write access. Step 8 uses the current GitHub team names to assign roles and applies grants to the selected repos. Blank cells add no grants. Inventory preserves edits to `gh_teams` when rerun.
+In `repos.csv`, enter the team slugs for each repo in `gh_teams`. For example, `payments; platform-star` grants two teams access to that repo. Team names containing `STAR` (case-insensitive) get `admin`. Other teams get `push` for read and write access. Step 7 uses the current GitHub team names to assign roles and applies grants to the selected repos. Blank cells add no grants. Inventory preserves edits to `gh_teams` when rerun.
 
 GitHub grants access directly to each team on each repo. The same team can appear on repo rows from different ADO projects. Manage any revocations separately in GitHub.
 

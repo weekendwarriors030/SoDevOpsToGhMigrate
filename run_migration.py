@@ -1,6 +1,6 @@
 """Run the ADO -> GitHub migration (steps 1-8) for a wave, with a pause to fill in secrets.
-Step 7 creates Azure Pipelines in each repo's source project for migrated GitHub repos.
-Step 8 applies repository access for existing GitHub teams from repos.csv.
+Step 6 creates Azure Pipelines in each repo's source project for migrated GitHub repos.
+Step 7 applies repository access for existing GitHub teams from repos.csv.
 
     python run_migration.py --wave 1                  # all steps
     python run_migration.py --wave 1 --steps 3-5      # only steps 3, 4 and 5
@@ -17,13 +17,14 @@ Stops when a step fails.
 from __future__ import annotations
 
 import argparse
-import os
 import sys
+from argparse import ArgumentParser, Namespace
 
-from common import ask, banner, load_config, load_repos, select_repos, setup_logging
-from steps.steps import DEFAULT_STEPS, parse_steps, steps
-
-HERE = os.path.dirname(os.path.abspath(__file__))
+from app.cli_helpers import ask, banner, setup_logging
+from app.config import load_config
+from app.naming import github_repo_target
+from app.repositories import load_repos, select_repos
+from app.steps.steps import DEFAULT_STEPS, parse_steps, steps
 
 
 def selection_args(args) -> list[str]:
@@ -32,7 +33,7 @@ def selection_args(args) -> list[str]:
     return out + (["--all"] if args.all else [])
 
 
-def main() -> int:
+def parse_args() -> tuple[Namespace, ArgumentParser]:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--steps", type=parse_steps, default=DEFAULT_STEPS,
@@ -57,27 +58,28 @@ def main() -> int:
                         help="skip the step 4 pause and any unfilled secrets")
     parser.add_argument("--direct", action="store_true",
                         help="commit golden-path workflows to the default branch without a pull request")
-    parser.add_argument("--service-connection-id", help="Azure Pipelines GitHub service connection ID")
     parser.add_argument("--branch", help="branch for Azure Pipelines (default: ADO_PIPELINE_BRANCH or master)")
     parser.add_argument("--yaml-path", help="override the Azure Pipelines YAML path for selected repos")
     parser.add_argument("--report", help="output path when running a single report-writing step")
     args = parser.parse_args()
-    os.chdir(HERE)
+    return args, parser
+
+
+def main() -> int:
+    args, parser = parse_args()
     selected_steps = args.steps
+    setup_logging()
+    cfg = load_config(args.env_file)
+
     if any(n > 1 for n in selected_steps) and not (args.wave or args.repo or args.all):
         parser.error("Select repos with --wave N, --repo NAME or --all")
     if args.report and len(set(selected_steps) - {1, 3}) != 1:
         parser.error("--report requires a single report-writing step")
+    if 6 in selected_steps and not cfg.ado_github_service_connection_id:
+        parser.error("Set ADO_GITHUB_SERVICE_CONNECTION_ID in .env")
 
-    setup_logging()
-    cfg = load_config(args.env_file)
     args.secrets_file = args.secrets_file or cfg.setting("SECRETS_FILE", "secrets.json")
     args.team_map = args.team_map or cfg.setting("TEAM_REPO_MAP_CSV", "team_repos.csv")
-    args.service_connection_id = (args.service_connection_id
-                                  or cfg.setting("ADO_GITHUB_SERVICE_CONNECTION_ID").strip())
-    if 7 in selected_steps and not args.service_connection_id:
-        parser.error("Set ADO_GITHUB_SERVICE_CONNECTION_ID in .env or pass --service-connection-id")
-
     print(f"Running steps {', '.join(map(str, selected_steps))}"
           f"{' (dry run)' if args.dry_run else ''} for: {' '.join(selection_args(args)) or '-'}")
 
@@ -87,8 +89,8 @@ def main() -> int:
             while True:
                 all_rows = load_repos(cfg.repos_csv)
                 for row in all_rows:
-                    if row["gh_repo"]:
-                        row["gh_repo"] += args.repo_suffix
+                    row["gh_repo_base"] = row["gh_repo"]
+                    row["gh_repo"] = github_repo_target(row, cfg.gh_repo_project_prefix, args.repo_suffix)
                 selected = select_repos(all_rows, args)
                 if selected:
                     break
@@ -101,6 +103,7 @@ def main() -> int:
         steps(n, args, cfg, all_rows, selected)
     banner("Done")
     return 0
+
 
 
 if __name__ == "__main__":

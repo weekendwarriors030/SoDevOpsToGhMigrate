@@ -19,8 +19,11 @@ import os
 import shutil
 from datetime import datetime
 
-from common import (SECRET_PLACEHOLDER, MigrationContext, RepoIndex, log,
-                    placeholder_secret_entries, read_json_file, split_secret_entry, write_json_file)
+from ..logging_config import log
+from ..migration_context import MigrationContext
+from ..repo_index import RepoIndex
+from ..secret_files import (SECRET_PLACEHOLDER, placeholder_secret_entries, read_json_file,
+                            split_secret_entry, write_json_file)
 
 
 def merge(existing: dict, key: str, ado_vars: dict, all_secret: bool, stats: dict) -> None:

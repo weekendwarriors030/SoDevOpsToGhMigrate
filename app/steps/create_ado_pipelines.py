@@ -28,8 +28,13 @@ from copy import deepcopy
 from datetime import datetime
 from urllib.parse import quote
 
-from common import (AdoClient, ApiError, MigrationContext, _check, _request, github_repo_key,
-                    log, write_report)
+from ..ado_client import AdoClient
+from ..cli_helpers import write_report
+from ..http import ApiError, _check, _request
+from ..logging_config import log
+from ..migration_context import MigrationContext
+from ..naming import github_repo_key
+from ..secret_files import write_json_file
 
 API_VERSION = "7.1"
 PERMISSIONS_API_VERSION = "7.1-preview.1"
@@ -51,7 +56,7 @@ def existing_github_pipelines(definitions: list[dict], gh_org: str) -> dict[str,
 
 def source_pipelines(ado: AdoClient, definitions: list[dict], project: str,
                      ado_repo_id: str, ado_repo_name: str) -> list[dict]:
-    """Load TfsGit definitions for one source repo, including their full YAML/config data."""
+    """Load the full TfsGit definitions associated with one source repo."""
     matches = []
     for summary in definitions:
         repository = summary.get("repository") or {}
@@ -59,7 +64,7 @@ def source_pipelines(ado: AdoClient, definitions: list[dict], project: str,
             continue
         repo_id = repository.get("id")
         same_repo = (str(repo_id) == str(ado_repo_id) if ado_repo_id and repo_id
-                     else repository.get("name", "").split("/")[-1].casefold()
+                     else (repository.get("name") or "").split("/")[-1].casefold()
                      == ado_repo_name.casefold())
         if not same_repo:
             continue
@@ -249,7 +254,7 @@ def copy_environment_permissions(ado: AdoClient, project: str,
 
 def run(args, context: MigrationContext) -> int:
     cfg = context.cfg
-    service_connection_id = args.service_connection_id
+    service_connection_id = cfg.ado_github_service_connection_id
     branch = args.branch or os.getenv("ADO_PIPELINE_BRANCH", "master").strip() or "master"
     yaml_path = (args.yaml_path or os.getenv("ADO_PIPELINE_YAML_PATH", "azure-pipelines.yml").strip()
                  or "azure-pipelines.yml")
@@ -278,22 +283,22 @@ def run(args, context: MigrationContext) -> int:
     clone_ids_by_source: dict[str, dict[int, list[int]]] = {}
     clone_rows: dict[int, int] = {}
     for row in selected:
-        repo = row["gh_repo"]
-        project = row["ado_project"]
-        key = f"{cfg.gh_org}/{repo}".casefold()
+        project, ado_repo, gh_repo = row["ado_project"], row["ado_repo"], row["gh_repo"]
+        report_repo = {"ado_project": project, "ado_repo": ado_repo, "gh_repo": gh_repo}
+        key = f"{cfg.gh_org}/{gh_repo}".casefold()
         existing = by_project[project].get(key, [])
         if existing:
             names = ", ".join(f"{d.get('name', '(unnamed)')} (#{d.get('id')})" for d in existing)
-            log.info("[exists] %s/%s already has pipeline(s): %s", project, repo, names)
-            report.append({"ado_project": project, "gh_repo": repo, "pipeline_name": names,
+            log.info("[exists] %s/%s already has pipeline(s): %s", project, gh_repo, names)
+            report.append({**report_repo, "pipeline_name": names,
                            "pipeline_id": ";".join(str(d.get("id", "")) for d in existing),
                            "status": "exists", "detail": "GitHub repo already has an ADO pipeline"})
             continue
 
         if overwrite_pipeline:
-            pipeline_name = f"{repo}-{datetime.now().strftime('%H%M%S')}"
+            pipeline_name = f"{gh_repo}-{datetime.now().strftime('%H%M%S')}"
             command = [az_cli, "pipelines", "create", "--name", pipeline_name,
-                       "--repository", f"https://github.com/{cfg.gh_org}/{repo}",
+                       "--repository", f"https://github.com/{cfg.gh_org}/{gh_repo}",
                        "--repository-type", "github", "--branch", branch,
                        "--yml-path", yaml_path, "--service-connection", service_connection_id,
                        "--org", cfg.ado_org_url, "--project", project]
@@ -302,7 +307,7 @@ def run(args, context: MigrationContext) -> int:
                 log.info("[dry-run] %s", detail)
                 status, pipeline_id = "dry-run", ""
             else:
-                log.info("Creating pipeline for %s/%s as %s", project, repo, pipeline_name)
+                log.info("Creating pipeline for %s/%s as %s", project, gh_repo, pipeline_name)
                 result = subprocess.run(command, capture_output=True, text=True, env=env,
                                         encoding="utf-8", errors="replace")
                 if result.returncode == 0:
@@ -320,20 +325,21 @@ def run(args, context: MigrationContext) -> int:
                              if line.strip()]
                     detail = lines[-1] if lines else f"az exited with code {result.returncode}"
                     pipeline_id = ""
-                    log.error("[failed] %s/%s: %s", project, repo, detail)
+                    log.error("[failed] %s/%s: %s", project, gh_repo, detail)
             if status != "failed":
-                log.info("[%s] %s/%s pipeline %s", status, project, repo, pipeline_name)
-            report.append({"ado_project": project, "gh_repo": repo, "pipeline_name": pipeline_name,
+                log.info("[%s] %s/%s pipeline %s", status, project, gh_repo, pipeline_name)
+            report.append({**report_repo, "pipeline_name": pipeline_name,
                            "pipeline_id": pipeline_id, "status": status, "detail": detail})
             continue
 
         sources = source_pipelines(ado, definitions_by_project[project], project,
-                                   row.get("ado_repo_id", ""), row["ado_repo"])
+                                   row.get("ado_repo_id", ""), ado_repo)
+
         if not sources:
             detail = ("OVERWRITE_PIPELINE=false requires at least one TfsGit pipeline "
-                      f"for source repo {row['ado_repo']}")
-            log.warning("[failed] %s/%s: %s", project, repo, detail)
-            report.append({"ado_project": project, "gh_repo": repo, "pipeline_name": "",
+                      f"for source repo {ado_repo}")
+            log.warning("[failed] %s/%s: %s", project, gh_repo, detail)
+            report.append({**report_repo, "pipeline_name": "",
                            "pipeline_id": "", "status": "ok", "detail": detail})
             continue
 
@@ -341,17 +347,17 @@ def run(args, context: MigrationContext) -> int:
             permissions_by_project[project] = project_variable_group_permissions(ado, project)
         project_permissions = permissions_by_project[project]
         branch_name = (row.get("ado_default_branch") or branch).removeprefix("refs/heads/")
-        gh_repo_key_name = f"{cfg.gh_org}/{repo}"
+        gh_repo_key_name = f"{cfg.gh_org}/{gh_repo}"
         api_url = f"{cfg.gh_api_url.rstrip('/')}/repos/{gh_repo_key_name}"
         web_url = github_web_base(cfg.gh_api_url)
         clone_names, clone_ids, row_errors = [], [], []
         report_index = len(report)
         for source in sources:
             source_id = int(source["id"])
-            clone_name = f"{source.get('name', repo)}_gh_{source_id}"
+            clone_name = f"{source.get('name', ado_repo)}_gh_{source_id}"
             groups = clone_groups_for_source(ado, project, source, source_id, project_permissions)
             log.info("Source: %s (#%s) -> %s/%s", source.get("name", "(unnamed)"),
-                     source_id, cfg.gh_org, repo)
+                     source_id, cfg.gh_org, gh_repo)
             for group in groups:
                 action = "already allowed for all pipelines" if group["all_pipelines"] else "authorize clone"
                 log.info("Variable group: %s (#%s) - %s", group["name"], group["id"], action)
@@ -387,11 +393,11 @@ def run(args, context: MigrationContext) -> int:
             except (ApiError, KeyError, ValueError) as exc:
                 row_errors.append(f"{source.get('name', source_id)}: {exc}")
                 log.error("Failed to clone pipeline #%s for %s/%s: %s", source_id,
-                          project, repo, exc)
+                          project, gh_repo, exc)
 
         status = "failed" if row_errors else ("dry-run" if args.dry_run else "created")
         detail = "; ".join(row_errors)
-        report.append({"ado_project": project, "gh_repo": repo,
+        report.append({**report_repo,
                        "pipeline_name": ";".join(clone_names),
                        "pipeline_id": ";".join(str(i) for i in clone_ids),
                        "status": status, "detail": detail})
@@ -437,7 +443,7 @@ def run(args, context: MigrationContext) -> int:
                 report[row_index]["detail"] = f"{previous}; {message}" if previous else message
 
     write_report(args.report or "step6_report.csv", report,
-                 ["ado_project", "gh_repo", "pipeline_name", "pipeline_id", "status", "detail"])
+                 ["ado_project", "ado_repo", "gh_repo", "pipeline_name", "pipeline_id", "status", "detail"])
     failures = sum(item["status"] == "failed" for item in report)
     log.info("Done: %d repos, %d failed%s", len(selected), failures,
              " (dry run)" if args.dry_run else "")
