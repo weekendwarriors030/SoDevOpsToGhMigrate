@@ -1,4 +1,4 @@
-"""Shared building blocks for the ADO -> GitHub migration toolchain (steps 1-7)."""
+"""Shared building blocks for the ADO -> GitHub migration toolchain."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import time
 from dataclasses import dataclass
 from urllib.parse import quote, urlparse
@@ -23,7 +22,7 @@ from nacl import encoding, public
 log = logging.getLogger("ado2gh")
 
 ADO_API = "7.1"
-REPO_FIELDS = ["wave", "ado_project", "ado_repo", "gh_repo", "gh_visibility", "ado_repo_id",
+REPO_FIELDS = ["wave", "ado_project", "ado_repo", "gh_repo", "gh_visibility", "gh_teams", "ado_repo_id",
                "ado_default_branch", "size_bytes", "pipelines", "notes"]
 
 
@@ -65,6 +64,10 @@ def gh_name(ado_name: str) -> str:
 def gh_repo_name(ado_repo: str) -> str:
     """GitHub repo names allow [A-Za-z0-9._-]."""
     return re.sub(r"[^A-Za-z0-9._-]+", "-", ado_repo).strip("-") or "repo"
+
+
+def github_team_role(team_name: str) -> str:
+    return "admin" if "star" in team_name.casefold() else "push"
 
 
 def slugify(name: str) -> str:
@@ -174,6 +177,16 @@ class GhClient:
     def repo_id(self, repo: str) -> int | None:
         info = self.repo(repo)
         return info["id"] if info else None
+
+    def teams(self) -> list[dict]:
+        teams, page = [], 1
+        while True:
+            resp = _check(self._call("GET", f"/orgs/{self.org}/teams",
+                                     params={"per_page": 100, "page": page}))
+            teams.extend(resp.json())
+            if "next" not in resp.links:
+                return teams
+            page += 1
 
     def branch_heads(self, repo: str) -> dict[str, str]:
         heads, page = {}, 1
@@ -346,7 +359,7 @@ def load_config(env_file: str = ".env") -> Config:
 
 def load_repos(path: str) -> list[dict]:
     if not os.path.exists(path):
-        raise SystemExit(f"{path} not found - run step1_inventory.py first")
+        raise SystemExit(f"{path} not found - run run_migration.py --steps 1 first")
     with open(path, encoding="utf-8-sig", newline="") as f:
         return [{k: (v or "").strip() for k, v in row.items()} for row in csv.DictReader(f)]
 
@@ -360,8 +373,6 @@ def save_repos(path: str, rows: list[dict]) -> None:
 
 def select_repos(rows: list[dict], args: argparse.Namespace) -> list[dict]:
     """Rows matching --wave / --repo (repo or project/repo), or all rows with --all."""
-    if not (args.wave or args.repo or args.all):
-        raise SystemExit("Select repos with --wave N, --repo NAME (repeatable) or --all")
     if args.all:
         return rows
     wanted = {r.lower() for r in args.repo}
@@ -372,38 +383,14 @@ def select_repos(rows: list[dict], args: argparse.Namespace) -> list[dict]:
 
 
 @dataclass
-class RepoSelection:
-    """Configuration and the full/selected repo rows shared by step runners."""
+class MigrationContext:
+    """Configuration, clients and repository scope for a migration step."""
 
     cfg: Config
     all_rows: list[dict]
     selected: list[dict]
-
-
-def load_repo_selection(args: argparse.Namespace) -> RepoSelection:
-    cfg = load_config(args.env_file)
-    all_rows = load_repos(cfg.repos_csv)
-    return RepoSelection(cfg, all_rows, select_repos(all_rows, args))
-
-
-@dataclass
-class MigrationContext(RepoSelection):
-    """Repo selection plus API clients used by a migration step."""
-
     ado: AdoClient
-    gh: GhClient | None
-
-
-def load_migration_context(args: argparse.Namespace, *, include_github: bool = True,
-                           gh_dry_run: bool | None = None) -> MigrationContext:
-    selection = load_repo_selection(args)
-    ado = AdoClient(selection.cfg.ado_org_url, selection.cfg.ado_pat)
-    gh = None
-    if include_github:
-        dry_run = getattr(args, "dry_run", False) if gh_dry_run is None else gh_dry_run
-        gh = GhClient(selection.cfg.gh_api_url, selection.cfg.gh_org, selection.cfg.gh_token,
-                      dry_run=dry_run)
-    return MigrationContext(selection.cfg, selection.all_rows, selection.selected, ado, gh)
+    gh: GhClient
 
 
 class RepoIndex:
@@ -426,20 +413,19 @@ class RepoIndex:
 
 # --------------------------------------------------------------------------- CLI helpers
 
-def base_parser(description: str, selection: bool = True,
-                dry_run: bool = True) -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=description,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
-    if dry_run:
-        parser.add_argument("--dry-run", action="store_true", help="plan only, change nothing")
-    if selection:
-        parser.add_argument("--wave", action="append", default=[],
-                            help="process repos of this wave in repos.csv (repeatable)")
-        parser.add_argument("--repo", action="append", default=[],
-                            help="process this ADO repo, 'repo' or 'project/repo' (repeatable)")
-        parser.add_argument("--all", action="store_true", help="process every repo in repos.csv")
-    parser.add_argument("--env-file", default=".env", help="path to .env file")
-    return parser
+def banner(text: str) -> None:
+    print(f"\n{'=' * 78}\n  {text}\n{'=' * 78}", flush=True)
+
+
+def ask(prompt: str, choices: tuple[str, ...]) -> str:
+    while True:
+        try:
+            answer = input(f"\n{prompt} [{'/'.join(choices)}]: ").strip().lower()
+        except EOFError:
+            raise SystemExit("\nNo input available (non-interactive shell) - aborted.")
+        if answer in choices:
+            return answer
+        print(f"Please type one of: {', '.join(choices)}")
 
 
 def setup_logging() -> None:

@@ -13,8 +13,8 @@ Configuration:
                                     pipeline permissions
 
 Usage:
-    python step7_create_ado_pipelines.py --wave 1 --dry-run
-    python step7_create_ado_pipelines.py --wave 1
+    python run_migration.py --steps 7 --wave 1 --dry-run
+    python run_migration.py --steps 7 --wave 1
 """
 
 from __future__ import annotations
@@ -24,13 +24,12 @@ import os
 import shlex
 import shutil
 import subprocess
-import sys
 from copy import deepcopy
 from datetime import datetime
 from urllib.parse import quote
 
-from common import (AdoClient, ApiError, _check, _request, base_parser, github_repo_key,
-                    load_migration_context, log, setup_logging, write_report)
+from common import (AdoClient, ApiError, MigrationContext, _check, _request, github_repo_key,
+                    log, write_report)
 
 API_VERSION = "7.1"
 PERMISSIONS_API_VERSION = "7.1-preview.1"
@@ -248,23 +247,9 @@ def copy_environment_permissions(ado: AdoClient, project: str,
     return failures
 
 
-def main() -> int:
-    parser = base_parser(__doc__)
-    parser.add_argument("--service-connection-id", help="GitHub service connection ID")
-    parser.add_argument("--repo-suffix", default="",
-                        help="append this suffix to each GitHub repo name for this step")
-    parser.add_argument("--branch", help="branch to build (default: ADO_PIPELINE_BRANCH or master)")
-    parser.add_argument("--yaml-path", help="force this pipeline YAML path for every selected repo")
-    parser.add_argument("--report", default="step7_report.csv")
-    args = parser.parse_args()
-    setup_logging()
-
-    context = load_migration_context(args, include_github=False)
+def run(args, context: MigrationContext) -> int:
     cfg = context.cfg
-    service_connection_id = (args.service_connection_id
-                             or os.getenv("ADO_GITHUB_SERVICE_CONNECTION_ID", "").strip())
-    if not service_connection_id:
-        raise SystemExit("Set ADO_GITHUB_SERVICE_CONNECTION_ID in .env or pass --service-connection-id")
+    service_connection_id = args.service_connection_id
     branch = args.branch or os.getenv("ADO_PIPELINE_BRANCH", "master").strip() or "master"
     yaml_path = (args.yaml_path or os.getenv("ADO_PIPELINE_YAML_PATH", "azure-pipelines.yml").strip()
                  or "azure-pipelines.yml")
@@ -293,7 +278,7 @@ def main() -> int:
     clone_ids_by_source: dict[str, dict[int, list[int]]] = {}
     clone_rows: dict[int, int] = {}
     for row in selected:
-        repo = row["gh_repo"] + args.repo_suffix
+        repo = row["gh_repo"]
         project = row["ado_project"]
         key = f"{cfg.gh_org}/{repo}".casefold()
         existing = by_project[project].get(key, [])
@@ -451,13 +436,9 @@ def main() -> int:
                 message = "; ".join(messages)
                 report[row_index]["detail"] = f"{previous}; {message}" if previous else message
 
-    write_report(args.report, report,
+    write_report(args.report or "step7_report.csv", report,
                  ["ado_project", "gh_repo", "pipeline_name", "pipeline_id", "status", "detail"])
     failures = sum(item["status"] == "failed" for item in report)
     log.info("Done: %d repos, %d failed%s", len(selected), failures,
              " (dry run)" if args.dry_run else "")
     return 1 if failures else 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

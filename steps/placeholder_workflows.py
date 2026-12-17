@@ -31,9 +31,9 @@ Dry runs write previews to logs/step5_<repo>_<file>.yml.
     GOLDEN_PATH_REF=main                   branch or tag of that repo
 
 Usage:
-    python step5_placeholder_workflows.py --wave 1 --dry-run
-    python step5_placeholder_workflows.py --wave 1
-    python step5_placeholder_workflows.py --wave 1 --direct     # no pull request
+    python run_migration.py --steps 5 --wave 1 --dry-run
+    python run_migration.py --steps 5 --wave 1
+    python run_migration.py --steps 5 --wave 1 --direct     # no pull request
 """
 
 from __future__ import annotations
@@ -42,12 +42,10 @@ import base64
 import json
 import os
 import re
-import sys
 from urllib.parse import quote
 
-from common import (AdoClient, ApiError, GhClient, RepoIndex, _check, base_parser, gh_name,
-                    is_split_entry, load_migration_context, log, read_json_file,
-                    setup_logging, slugify, write_report)
+from common import (AdoClient, ApiError, GhClient, MigrationContext, RepoIndex, _check, gh_name,
+                    is_split_entry, log, read_json_file, slugify, write_report)
 
 # archetype -> file in GOLDEN_PATH_REPO/.github/workflows/
 GOLDEN_PATHS = {"nuget": "nuget.yml", "dotnet-ci": "dotnet-ci.yml", "container": "container.yml"}
@@ -163,7 +161,7 @@ def render_golden(project: str, d: dict, archetype: str, params: dict, uses: str
     lines = [
         f"# Golden path '{archetype}' for Azure DevOps pipeline {json.dumps(d['name'])} "
         f"(project {json.dumps(project)}, pipeline id {d['id']}).",
-        "# Created by step5_placeholder_workflows.py. The build logic lives in the golden path.",
+        "# Created by the migration tool. The build logic lives in the golden path.",
         f"name: {json.dumps(d['name'])}",
         "",
         "on:",
@@ -199,7 +197,7 @@ def render_placeholder(project: str, d: dict, environment: str | None, used: dic
         f"# Placeholder for Azure DevOps pipeline {json.dumps(d['name'])} "
         f"(project {json.dumps(project)}, pipeline id {d['id']}).",
         f"# No golden path: {reason}.",
-        "# Created by step5_placeholder_workflows.py - replace the steps with the converted "
+        "# Created by the migration tool - replace the steps with the converted "
         "pipeline.",
         f"name: {json.dumps(d['name'])}",
         "",
@@ -286,22 +284,11 @@ def ensure_pull_request(gh: GhClient, repo: str, base: str, body: str) -> str:
 
 # --------------------------------------------------------------------------- main
 
-def main() -> int:
-    parser = base_parser(__doc__)
-    parser.add_argument("--report", default="step5_report.csv")
-    parser.add_argument("--trigger", action="store_true",
-                        help="start each workflow on the default branch once so it shows up in "
-                             "the Actions tab (pull-request workflows run on the PR instead)")
-    parser.add_argument("--direct", action="store_true",
-                        help="commit golden-path workflows to the default branch, no pull request")
-    args = parser.parse_args()
-    setup_logging()
-    context = load_migration_context(args)
+def run(args, context: MigrationContext) -> int:
     cfg, ado, gh = context.cfg, context.ado, context.gh
-    assert gh is not None
     selected = context.selected
     index = RepoIndex(selected)
-    secrets_file = read_json_file(os.getenv("SECRETS_FILE") or "secrets.json")
+    secrets_file = read_json_file(args.secrets_file)
     os.makedirs("logs", exist_ok=True)
 
     templates_repo = os.getenv("GOLDEN_PATH_REPO") or "pipeline-templates"
@@ -447,12 +434,8 @@ def main() -> int:
             for path, _, entry in files:
                 report.append({**entry, "status": "failed", "detail": str(e)[:300]})
 
-    write_report(args.report, report,
+    write_report(args.report or "step5_report.csv", report,
                  ["ado_project", "pipeline", "gh_repo", "path", "type", "status", "detail"])
     log.info("Done: %d pipelines, %d failed%s", len(report), failures,
              " (dry run, previews in logs/)" if args.dry_run else "")
     return 1 if failures else 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

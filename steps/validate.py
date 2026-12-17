@@ -8,27 +8,17 @@ Checks per repo:
   workflows  every ADO pipeline has a GitHub workflow with the same name
 
 Usage:
-    python step6_validate.py --wave 1
+    python run_migration.py --steps 6 --wave 1
 """
 
 from __future__ import annotations
 
-import sys
-from xmlrpc import server
-
-from common import (RepoIndex, base_parser, load_migration_context, log, setup_logging,
-                    write_report)
-from step4_migrate_variables import build_plan, plan_config
+from common import MigrationContext, RepoIndex, log, write_report
+from .migrate_variables import build_plan, plan_config
 
 
-def main() -> int:
-    parser = base_parser(__doc__, dry_run=False)
-    parser.add_argument("--report", default="step6_report.csv")
-    args = parser.parse_args()
-    setup_logging()
-    context = load_migration_context(args, gh_dry_run=True)
+def run(args, context: MigrationContext) -> int:
     cfg, ado, gh = context.cfg, context.ado, context.gh
-    assert gh is not None
     selected = context.selected
     report: list[dict] = []
 
@@ -65,7 +55,7 @@ def main() -> int:
 
     # Variables / secrets: compare GitHub with what step 4 would set
     if present:
-        plan = build_plan(ado, gh, plan_config(cfg), context.all_rows, present)
+        plan = build_plan(ado, gh, plan_config(context, args), context.all_rows, present)
         cache: dict[tuple[str, str], dict] = {}
         results: dict[tuple[str, str], list[str]] = {}
         for item in plan.items.values():
@@ -105,11 +95,7 @@ def main() -> int:
             check(repo, "workflows", True, f"{len(names)} pipelines" +
                   (f"; no workflow for: {', '.join(missing[:5])}" if missing else ""))
 
-    write_report(args.report, report, ["gh_repo", "check", "status", "detail"])
+    write_report(args.report or "step6_report.csv", report, ["gh_repo", "check", "status", "detail"])
     failed = sum(1 for r in report if r["status"] == "FAIL")
     log.info("Done: %d checks, %d failed", len(report), failed)
     return 1 if failed else 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

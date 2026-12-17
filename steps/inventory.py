@@ -2,24 +2,24 @@
 
 Writes:
   logs/inventory-*/  CSV reports from gh ado2gh inventory-report.
-  repos.csv      one row per ADO repo. Edit the 'wave', 'gh_repo' and 'gh_visibility' columns
+  repos.csv      one row per ADO repo. Edit 'wave', 'gh_repo', 'gh_visibility' and 'gh_teams'
                  to plan the migration. Re-running keeps your edits and adds new repos.
   pipelines.csv  one row per ADO pipeline (informational).
+  team_repos.csv GitHub team slugs and roles.
 
 Usage:
-    python step1_inventory.py
-    python step1_inventory.py --project MyProject
+    python run_migration.py --steps 1
+    python run_migration.py --steps 1 --project MyProject
 """
 
 from __future__ import annotations
 
 import os
-import sys
 import tempfile
 from collections import Counter
 
-from common import (AdoClient, Config, GhClient, base_parser, gh_repo_name, load_config,
-                    load_repos, log, run_ado2gh, save_repos, setup_logging, write_report)
+from common import (ApiError, Config, MigrationContext, github_team_role, gh_repo_name,
+                    load_repos, log, run_ado2gh, save_repos, write_report)
 
 
 def run_inventory_report(cfg: Config, projects: list[str]) -> int:
@@ -43,18 +43,11 @@ def run_inventory_report(cfg: Config, projects: list[str]) -> int:
     return 0
 
 
-def main() -> int:
-    parser = base_parser(__doc__, selection=False, dry_run=False)
-    parser.add_argument("--project", action="append", default=[],
-                        help="only inventory this ADO project (repeatable)")
-    args = parser.parse_args()
-    setup_logging()
-    cfg = load_config(args.env_file)
+def run(args, context: MigrationContext) -> int:
+    cfg, ado, gh = context.cfg, context.ado, context.gh
     code = run_inventory_report(cfg, args.project)
     if code != 0:
         return code
-    ado = AdoClient(cfg.ado_org_url, cfg.ado_pat)
-    gh = GhClient(cfg.gh_api_url, cfg.gh_org, cfg.gh_token)
 
     existing = {(r["ado_project"], r["ado_repo"]): r
                 for r in (load_repos(cfg.repos_csv) if os.path.exists(cfg.repos_csv) else [])}
@@ -83,9 +76,10 @@ def main() -> int:
             rows.append({
                 "wave": old.get("wave", ""),
                 "ado_project": project,
-                "ado_repo": r["name"], # + args.repo_suffix,
+                "ado_repo": r["name"],
                 "gh_repo": old.get("gh_repo") or gh_repo_name(r["name"]),
                 "gh_visibility": old.get("gh_visibility") or "private",
+                "gh_teams": old.get("gh_teams", ""),
                 "ado_repo_id": r["id"],
                 "ado_default_branch": (r.get("defaultBranch") or "").removeprefix("refs/heads/"),
                 "size_bytes": r.get("size", 0),
@@ -115,10 +109,14 @@ def main() -> int:
     for r in rows:
         if "CHECK:" in r["notes"]:
             log.warning("%s/%s: %s", r["ado_project"], r["ado_repo"], r["notes"])
-    log.info("Next: fill in the 'wave' column in %s, then run step2_migrate_repos.py --wave 1",
-             cfg.repos_csv)
+    try:
+        teams = gh.teams()
+    except ApiError as exc:
+        log.error("Could not list GitHub teams: %s", exc)
+        return 1
+    team_rows = [{"team_slug": team["slug"], "team_name": team["name"],
+                  "role": github_team_role(team["name"])}
+                 for team in sorted(teams, key=lambda team: team["name"].casefold())]
+    write_report(args.team_map, team_rows, ["team_slug", "team_name", "role"])
+    log.info("Next: fill in the 'wave' and 'gh_teams' columns in %s", cfg.repos_csv)
     return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

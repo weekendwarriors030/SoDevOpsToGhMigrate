@@ -4,36 +4,26 @@ Repos that already exist in GitHub are skipped, so re-running a wave is safe.
 Each migration's log is saved in logs/step2_<repo>.log.
 
 Usage:
-    python step2_migrate_repos.py --wave 1 --dry-run
-    python step2_migrate_repos.py --wave 1
-    python step2_migrate_repos.py --wave 1 --repo-suffix=-test
-    python step2_migrate_repos.py --repo my-repo
+    python run_migration.py --steps 2 --wave 1 --dry-run
+    python run_migration.py --steps 2 --wave 1
+    python run_migration.py --steps 2 --wave 1 --repo-suffix=-test
+    python run_migration.py --steps 2 --repo my-repo
 """
 
 from __future__ import annotations
 
 import os
-import sys
 
-from common import (base_parser, load_migration_context, log, run_ado2gh, setup_logging,
-                    write_report)
+from common import MigrationContext, log, run_ado2gh, write_report
 
 
-def main() -> int:
-    parser = base_parser(__doc__)
-    parser.add_argument("--report", default="step2_report.csv")
-    parser.add_argument("--repo-suffix", default="",
-                        help="append this suffix to each GitHub repo name for this step")
-    args = parser.parse_args()
-    setup_logging()
-    context = load_migration_context(args)
+def run(args, context: MigrationContext) -> int:
     cfg, gh, rows = context.cfg, context.gh, context.selected
-    assert gh is not None
     os.makedirs("logs", exist_ok=True)
 
     report, failures = [], 0
     for r in rows:
-        target_repo = r["gh_repo"] + args.repo_suffix
+        target_repo = r["gh_repo"]
         name = f"{r['ado_project']}/{r['ado_repo']} -> {cfg.gh_org}/{target_repo}"
         cmd = [
             "migrate-repo",
@@ -66,10 +56,6 @@ def main() -> int:
         report.append({"ado_project": r["ado_project"], "ado_repo": r["ado_repo"],
                        "gh_repo": target_repo, "status": status, "detail": detail})
 
-    write_report(args.report, report, ["ado_project", "ado_repo", "gh_repo", "status", "detail"])
+    write_report(args.report or "step2_report.csv", report, ["ado_project", "ado_repo", "gh_repo", "status", "detail"])
     log.info("Done: %d repos, %d failed%s", len(rows), failures, " (dry run)" if args.dry_run else "")
     return 1 if failures else 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

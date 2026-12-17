@@ -11,18 +11,23 @@ Conflicting values on a repo go to a GitHub environment named after the pipeline
 Conflicting values at org level keep the first value and are reported as 'conflict'.
 
 Usage:
-    python step4_migrate_variables.py --wave 1 --dry-run
-    python step4_migrate_variables.py --wave 1
+    python run_migration.py --steps 4 --wave 1 --dry-run
+    python run_migration.py --steps 4 --wave 1
 """
 
 from __future__ import annotations
 
-import sys
+import json
+import logging
+import os
+import shutil
+import subprocess
 from dataclasses import dataclass, field
 
-from common import (AdoClient, ApiError, GhClient, RepoIndex, base_parser, gh_name,
-                    is_placeholder, is_split_entry, load_migration_context, log,
-                    read_json_file, setup_logging, write_report)
+from common import (SECRET_PLACEHOLDER, AdoClient, ApiError, GhClient, MigrationContext,
+                    RepoIndex, ask, banner, gh_name, is_placeholder, is_split_entry, log,
+                    placeholder_secret_entries, read_json_file, split_secret_entry,
+                    write_json_file, write_report)
 
 VALID_TARGETS = {"repo", "environment", "org", "skip"}
 REPORT_FIELDS = ["source", "ado_variable", "target", "gh_name", "type", "status", "detail"]
@@ -265,35 +270,150 @@ def execute(plan: Plan, gh: GhClient) -> int:
     return failures
 
 
-def plan_config(cfg) -> dict:
+def plan_config(context: MigrationContext, args) -> dict:
+    cfg = context.cfg
     default_linked = cfg.setting("DEFAULT_LINKED_GROUP_TARGET", "repo")
     org_visibility = cfg.setting("GH_ORG_VARIABLE_VISIBILITY", "private")
     if default_linked not in ("repo", "environment", "org"):
         raise SystemExit("DEFAULT_LINKED_GROUP_TARGET must be repo, environment or org")
     if org_visibility not in ("all", "private", "selected"):
         raise SystemExit("GH_ORG_VARIABLE_VISIBILITY must be all, private or selected")
+    mapping = read_json_file(cfg.setting("MAPPING_FILE", "mapping.json"), "mapping file")
+    if args.repo_suffix:
+        targets = {row["gh_repo"].removesuffix(args.repo_suffix): row["gh_repo"]
+                   for row in context.all_rows if row["gh_repo"]}
+        for group in mapping.get("variableGroups", {}).values():
+            if group.get("repos"):
+                group["repos"] = [targets.get(repo, repo) for repo in group["repos"]]
     return {
-        "mapping": read_json_file(cfg.setting("MAPPING_FILE", "mapping.json"), "mapping file"),
-        "secrets": read_json_file(cfg.setting("SECRETS_FILE", "secrets.json"), "secrets file"),
+        "mapping": mapping,
+        "secrets": read_json_file(args.secrets_file, "secrets file"),
         "default_linked_target": default_linked,
         "org_visibility": org_visibility,
         "force_listed_secrets": cfg.flag("SECRETS_FILE_FORCES_SECRET", True),
     }
 
 
-def main() -> int:
-    parser = base_parser(__doc__)
-    parser.add_argument("--report", default="step4_report.csv")
-    parser.add_argument("--allow-missing-secrets", action="store_true",
-                        help="run even if secrets.json still has unfilled placeholders "
-                             "(those secrets are skipped)")
-    args = parser.parse_args()
-    setup_logging()
-    context = load_migration_context(args)
-    cfg, ado, gh = context.cfg, context.ado, context.gh
-    assert gh is not None
+def missing_secrets(args, context: MigrationContext) -> list[tuple[str, str, str]]:
+    """(section, key, name) of secrets step 4 would skip because secrets.json has no value yet.
+    The file is re-read on every call."""
+    logger = logging.getLogger("ado2gh")
+    level = logger.level
+    logger.setLevel(logging.WARNING)  # keep the plan quiet; we only need the missing secrets
+    try:
+        plan = build_plan(
+            context.ado, context.gh, plan_config(context, args),
+            context.all_rows, context.selected,
+        )
+    finally:
+        logger.setLevel(level)
+    section = {"group": "variableGroups", "pipeline": "pipelines"}
+    return sorted({(section[r["source"].split(":", 1)[0]], r["source"].split(":", 1)[1],
+                    r["ado_variable"]) for r in plan.report
+                   if r["detail"].startswith("secret value missing")})
 
-    plan = build_plan(ado, gh, plan_config(cfg), context.all_rows, context.selected)
+
+def write_placeholders(path: str, missing: list[tuple[str, str, str]]) -> int:
+    """Make sure every missing secret is in secrets.json with the placeholder value."""
+    data = read_json_file(path)
+    added = 0
+    for section, key, name in missing:
+        entries = data.setdefault(section, {})
+        entry = split_secret_entry(entries.get(key))
+        if name not in entry["secrets"] and name not in entry["variables"]:
+            entry["secrets"][name] = SECRET_PLACEHOLDER
+            added += 1
+        entries[key] = entry
+    if added:
+        write_json_file(path, data)
+    return added
+
+
+def placeholder_lines(path: str) -> list[str]:
+    """'line N: NAME' for every placeholder in the file, to find them quickly in an editor."""
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as f:
+        return [f"line {i}: {line.split(':', 1)[0].strip().strip('\"')}"
+                for i, line in enumerate(f, 1) if SECRET_PLACEHOLDER in line]
+
+
+def open_in_editor(path: str) -> None:
+    code = shutil.which("code") or shutil.which("code.cmd")
+    try:
+        if code:
+            subprocess.Popen([code, path], shell=code.lower().endswith(".cmd"))
+        elif hasattr(os, "startfile"):
+            os.startfile(path)
+    except OSError:
+        pass
+
+
+def placeholders_in_file(path: str) -> list[str]:
+    """Every entry in secrets.json that still has the placeholder value."""
+    return [f"{key} -> {name}"
+            for _, key, name in placeholder_secret_entries(read_json_file(path))]
+
+
+def secrets_pause(args, context: MigrationContext) -> None:
+    """Always stop before step 4 so secrets.json can be edited; re-read and check it on every
+    'continue'."""
+    path = os.path.abspath(args.secrets_file)
+    first = True
+    while True:
+        try:
+            missing = missing_secrets(args, context)  # placeholders this run needs
+            added = write_placeholders(path, missing)
+            needed = [f"{key} -> {name}" for _, key, name in missing]
+            other = [p for p in placeholders_in_file(path) if p not in needed]
+        except json.JSONDecodeError as e:
+            print(f"\n{path} is not valid JSON: {e.msg} (line {e.lineno}, column {e.colno}). "
+                  "Fix it, save, and type continue.")
+            if ask("Ready?", ("continue", "abort")) == "abort":
+                raise SystemExit("Aborted by user. Resume later with --steps 4-6.")
+            continue
+        if not first and not missing:
+            print("\nAll secrets needed for this run have a value - continuing with step 4.")
+            return
+        banner("MANUAL STEP: fill in the secrets before they are pushed to GitHub")
+        print(f"File: {path}")
+        if added:
+            print(f"({added} missing placeholder(s) were just added to the file.)")
+        if missing:
+            print(f"\nNeeded for this run ({len(missing)}):")
+            for m in needed:
+                print(f"  - {m}")
+        else:
+            print("\nNo placeholders left for the repos in this run.")
+        if other:
+            print(f"\nOther placeholders in the file, not used by this run ({len(other)}):")
+            for m in other:
+                print(f"  - {m}")
+        lines = placeholder_lines(path)
+        if lines:
+            print(f"\nReplace \"{SECRET_PLACEHOLDER}\" with the real value at:")
+            for line in lines:
+                print(f"  {line}")
+        if first and not args.no_open:
+            open_in_editor(path)
+            print("\nOpened the file in your editor. If it was already open, reload it first "
+                  "(it may have just been rewritten) so you don't save an older version.")
+        print("\nSave the file, then type 'continue' (the file is re-read and checked), 'skip' to "
+              "migrate without the missing secrets, or 'abort'. Placeholders are never pushed.")
+        answer = ask("Ready?", ("continue", "skip", "abort"))
+        first = False
+        if answer == "abort":
+            raise SystemExit("Aborted by user. Resume later with --steps 4-6.")
+        if answer == "skip":
+            args.allow_missing_secrets = bool(missing)
+            return
+        # 'continue' -> loop: re-read the file and check again
+
+
+def run(args, context: MigrationContext) -> int:
+    ado, gh = context.ado, context.gh
+
+    plan = build_plan(ado, gh, plan_config(context, args), context.all_rows, context.selected)
     missing = sorted({f"{r['source']} -> {r['ado_variable']}" for r in plan.report
                       if r["detail"].startswith("secret value missing")})
     if missing:
@@ -304,15 +424,11 @@ def main() -> int:
         if not args.dry_run and not args.allow_missing_secrets:
             log.error("Stopped before changing anything. Fill in the secrets and run again, or use "
                       "--allow-missing-secrets to skip them.")
-            write_report(args.report, plan.report, REPORT_FIELDS)
+            write_report(args.report or "step4_report.csv", plan.report, REPORT_FIELDS)
             return 2
     failures = execute(plan, gh)
-    write_report(args.report, plan.report, REPORT_FIELDS)
+    write_report(args.report or "step4_report.csv", plan.report, REPORT_FIELDS)
     skipped = sum(1 for r in plan.report if r["status"] in ("skipped", "conflict"))
     log.info("Done: %d planned, %d skipped/conflicts, %d failed%s", len(plan.items), skipped,
              failures, " (dry run)" if args.dry_run else "")
     return 1 if failures else 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

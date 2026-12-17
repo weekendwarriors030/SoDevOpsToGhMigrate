@@ -9,20 +9,18 @@ and "secrets", are kept; only new ADO variables are added. Waves accumulate in t
 The previous file is saved as <file>.<timestamp>.bak.
 
 Usage:
-    python step3_generate_secrets.py --wave 1
-    python step3_generate_secrets.py --all --output other.json
+    python run_migration.py --steps 3 --wave 1
+    python run_migration.py --steps 3 --all --output other.json
 """
 
 from __future__ import annotations
 
 import os
 import shutil
-import sys
 from datetime import datetime
 
-from common import (SECRET_PLACEHOLDER, RepoIndex, base_parser, load_migration_context, log,
-                    placeholder_secret_entries, read_json_file, setup_logging,
-                    split_secret_entry, write_json_file)
+from common import (SECRET_PLACEHOLDER, MigrationContext, RepoIndex, log,
+                    placeholder_secret_entries, read_json_file, split_secret_entry, write_json_file)
 
 
 def merge(existing: dict, key: str, ado_vars: dict, all_secret: bool, stats: dict) -> None:
@@ -42,13 +40,8 @@ def merge(existing: dict, key: str, ado_vars: dict, all_secret: bool, stats: dic
         existing[key] = entry
 
 
-def main() -> int:
-    parser = base_parser(__doc__, dry_run=False)
-    parser.add_argument("--output", help="output file (default: SECRETS_FILE from .env)")
-    args = parser.parse_args()
-    setup_logging()
-    context = load_migration_context(args, include_github=False)
-    output = args.output or os.getenv("SECRETS_FILE") or "secrets.json"
+def run(args, context: MigrationContext) -> int:
+    output = args.secrets_file
     index = RepoIndex(context.selected)
 
     data = read_json_file(output)
@@ -87,9 +80,5 @@ def main() -> int:
                     "--allow-missing-secrets).")
     else:
         log.info("All secrets have a value.")
-    log.info("Next: run step4_migrate_variables.py with the same selection")
+    log.info("Next: run run_migration.py --steps 4 with the same selection")
     return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
