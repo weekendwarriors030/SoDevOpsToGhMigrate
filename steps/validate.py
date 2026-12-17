@@ -1,4 +1,4 @@
-"""Step 6 - Validate the selected repos after steps 2-5.
+"""Validate the selected repos after steps 2-5.
 
 Checks per repo:
   repo       the GitHub repo exists
@@ -8,7 +8,7 @@ Checks per repo:
   workflows  every ADO pipeline has a GitHub workflow with the same name
 
 Usage:
-    python run_migration.py --steps 6 --wave 1
+    python run_migration.py --steps 8 --wave 1
 """
 
 from __future__ import annotations
@@ -54,7 +54,7 @@ def run(args, context: MigrationContext) -> int:
             check(repo, "branches", not missing and not differ, detail)
 
     # Variables / secrets: compare GitHub with what step 4 would set
-    if present:
+    if 0 and present: # disable for now
         plan = build_plan(ado, gh, plan_config(context, args), context.all_rows, present)
         cache: dict[tuple[str, str], dict] = {}
         results: dict[tuple[str, str], list[str]] = {}

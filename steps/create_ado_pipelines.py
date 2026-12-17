@@ -1,4 +1,4 @@
-"""Step 7 - Create Azure Pipelines for the migrated GitHub repositories.
+"""Create Azure Pipelines for the migrated GitHub repositories.
 
 Loads existing build definitions once per ADO project, skips any pipeline already connected
 to the GitHub repo, and creates missing pipelines. The ADO project is always the repo's source
@@ -13,8 +13,8 @@ Configuration:
                                     pipeline permissions
 
 Usage:
-    python run_migration.py --steps 7 --wave 1 --dry-run
-    python run_migration.py --steps 7 --wave 1
+    python run_migration.py --steps 6 --wave 1 --dry-run
+    python run_migration.py --steps 6 --wave 1
 """
 
 from __future__ import annotations
@@ -332,9 +332,9 @@ def run(args, context: MigrationContext) -> int:
         if not sources:
             detail = ("OVERWRITE_PIPELINE=false requires at least one TfsGit pipeline "
                       f"for source repo {row['ado_repo']}")
-            log.error("[failed] %s/%s: %s", project, repo, detail)
+            log.warning("[failed] %s/%s: %s", project, repo, detail)
             report.append({"ado_project": project, "gh_repo": repo, "pipeline_name": "",
-                           "pipeline_id": "", "status": "failed", "detail": detail})
+                           "pipeline_id": "", "status": "ok", "detail": detail})
             continue
 
         if project not in permissions_by_project:

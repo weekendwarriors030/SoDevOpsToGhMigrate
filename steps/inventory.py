@@ -1,4 +1,4 @@
-"""Step 1 - Inventory: list every ADO repo and pipeline.
+"""Inventory: list every ADO repo and pipeline.
 
 Writes:
   logs/inventory-*/  CSV reports from gh ado2gh inventory-report.

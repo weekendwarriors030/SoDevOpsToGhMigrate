@@ -1,4 +1,4 @@
-"""Step 4 - Migrate ADO variable groups and pipeline variables to GitHub variables/secrets
+"""Migrate ADO variable groups and pipeline variables to GitHub variables/secrets
 for the selected repos. Values come from ADO and secrets.json (made by step 3).
 
 Routing:

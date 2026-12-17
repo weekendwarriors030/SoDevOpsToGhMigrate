@@ -1,4 +1,4 @@
-"""Step 5 - Create a GitHub Actions workflow for every ADO pipeline of the selected repos.
+"""Create a GitHub Actions workflow for every ADO pipeline of the selected repos.
 
 Per repo, the type of application is detected from the files in the migrated GitHub repo:
   nuget       .NET library (.csproj without Web SDK)

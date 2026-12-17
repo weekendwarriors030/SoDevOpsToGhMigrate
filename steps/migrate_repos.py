@@ -1,4 +1,4 @@
-"""Step 2 - Migrate the git repos of a wave to GitHub with GEI (gh ado2gh migrate-repo).
+"""Migrate the git repos of a wave to GitHub with GEI (gh ado2gh migrate-repo).
 
 Repos that already exist in GitHub are skipped, so re-running a wave is safe.
 Each migration's log is saved in logs/step2_<repo>.log.

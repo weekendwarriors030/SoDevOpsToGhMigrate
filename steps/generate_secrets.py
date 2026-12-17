@@ -1,4 +1,4 @@
-"""Step 3 - Generate secrets.json from Azure DevOps for the selected repos.
+"""Generate secrets.json from Azure DevOps for the selected repos.
 
 Exports every variable of the pipelines that build the selected repos, plus the variable
 groups of their projects, with their values. ADO secret values can't be read through the API,

@@ -1,4 +1,4 @@
-"""Step 8 - Grant existing GitHub teams access to the repos assigned in repos.csv."""
+"""Grant existing GitHub teams access to the repos assigned in repos.csv."""
 
 from __future__ import annotations
 
