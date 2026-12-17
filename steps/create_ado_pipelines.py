@@ -436,7 +436,7 @@ def run(args, context: MigrationContext) -> int:
                 message = "; ".join(messages)
                 report[row_index]["detail"] = f"{previous}; {message}" if previous else message
 
-    write_report(args.report or "step7_report.csv", report,
+    write_report(args.report or "step6_report.csv", report,
                  ["ado_project", "gh_repo", "pipeline_name", "pipeline_id", "status", "detail"])
     failures = sum(item["status"] == "failed" for item in report)
     log.info("Done: %d repos, %d failed%s", len(selected), failures,

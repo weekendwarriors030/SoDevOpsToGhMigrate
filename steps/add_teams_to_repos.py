@@ -64,6 +64,6 @@ def run(args, context: MigrationContext) -> int:
                                                        status, team, cfg.gh_org, repo, role, detail)
         grant.update(status=status, detail=detail)
 
-    write_report(args.report or "step8_report.csv", grants, REPORT_FIELDS)
+    write_report(args.report or "step7_report.csv", grants, REPORT_FIELDS)
     log.info("Done: %d team/repo grants, %d failed", len(grants), failures)
     return 1 if failures else 0
