@@ -78,6 +78,8 @@ Instead of `--wave N` you can select repos with `--repo name` or `--repo project
 
 Step 1 creates it and you edit it. Re-running step 1 keeps your edits and adds new repos.
 The CSVs from `gh ado2gh inventory-report` are saved under `logs/inventory-*` for each run.
+`pipelines.csv` includes a `yaml_file` column with the configured YAML path, or `classic` for
+designer pipelines. Step 6 writes the resulting or intended path to `step6_report.csv` as well.
 
 | Column | Meaning |
 |---|---|
@@ -140,6 +142,7 @@ matching TfsGit pipeline by the original ADO repo ID or name, points the clone a
 GitHub repo, and copies the source pipeline's variable-group and environment pipeline permissions. Environment approvals and
 checks remain attached to the existing environments. The source pipeline remains in place.
 An explicit `--yaml-path` overrides the cloned definition's YAML path; otherwise the source path is kept.
+The `yaml_file` column in `pipelines.csv` and `step6_report.csv` records that path, or `classic`.
 The first pipeline creation can queue a run, so make sure its referenced variable groups and
 other protected resources are present and authorized.
 

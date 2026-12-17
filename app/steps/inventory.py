@@ -72,6 +72,7 @@ def run(args, context: MigrationContext) -> int:
                 "ado_project": project, "pipeline_id": d["id"], "pipeline_name": d["name"],
                 "folder": d.get("path", ""), "repo_type": repo.get("type", ""),
                 "ado_repo": (repo.get("name") or "").split("/")[-1],
+                "yaml_file": (d.get("process") or {}).get("yamlFilename") or "classic",
                 "variables": len(d.get("variables") or {}),
                 "variable_groups": len(d.get("variableGroups") or []),
                 "disabled": d.get("queueStatus") == "disabled",
