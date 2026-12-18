@@ -14,6 +14,7 @@ Usage:
 
 from __future__ import annotations
 
+import csv
 import os
 import tempfile
 from collections import Counter
@@ -27,10 +28,11 @@ from ..naming import github_repo_target, github_team_role, gh_repo_name
 from ..repositories import load_repos, save_repos
 
 
-def run_inventory_report(cfg: Config, projects: list[str]) -> int:
+def run_inventory_report(cfg: Config, projects: list[str]) -> tuple[int, list[dict]]:
     os.makedirs("logs", exist_ok=True)
     report_dir = tempfile.mkdtemp(prefix="inventory-", dir="logs")
     scopes = list(dict.fromkeys(projects)) or [None]
+    repo_rows = []
     for i, project in enumerate(scopes, start=1):
         cwd = os.path.join(report_dir, str(i)) if len(scopes) > 1 else report_dir
         cmd = ["inventory-report", "--ado-org", cfg.ado_org]
@@ -44,22 +46,62 @@ def run_inventory_report(cfg: Config, projects: list[str]) -> int:
         if result.returncode != 0:
             log.error("gh ado2gh inventory-report failed (exit code %d). See %s",
                       result.returncode, log_path)
-            return result.returncode
-    return 0
+            return result.returncode, repo_rows
+
+        inventory_csv = os.path.join(cwd, "repos.csv")
+        if os.path.isfile(inventory_csv):
+            with open(inventory_csv, encoding="utf-8-sig", newline="") as f:
+                repo_rows.extend(csv.DictReader(f))
+        else:
+            log.warning("gh ado2gh inventory-report did not create %s", inventory_csv)
+    return 0, repo_rows
+
+
+def report_repo_size(row: dict) -> int:
+    raw = row.get("compressed-repo-size-in-bytes") or row.get("size_bytes") or "0"
+    try:
+        return int(str(raw).replace(",", "").strip())
+    except ValueError:
+        return 0
+
+
+def report_pipeline_count(row: dict) -> int:
+    raw = row.get("pipeline-count") or row.get("pipelines") or "0"
+    try:
+        return int(str(raw).replace(",", "").strip())
+    except ValueError:
+        return 0
 
 
 def run(args, context: MigrationContext) -> int:
     cfg, ado, gh = context.cfg, context.ado, context.gh
-    code = run_inventory_report(cfg, args.project)
+    code, report_repos = run_inventory_report(cfg, args.project)
     if code != 0:
         return code
 
-    existing = {(r["ado_project"], r["ado_repo"]): r
+    reported_by_project: dict[str, dict[str, dict]] = {}
+    reported_project_names: dict[str, str] = {}
+    for item in report_repos:
+        project = (item.get("teamproject") or item.get("ado_project") or "").strip()
+        repo = (item.get("repo") or item.get("ado_repo") or "").strip()
+        if project and repo:
+            project_key = project.casefold()
+            reported_project_names.setdefault(project_key, project)
+            reported_by_project.setdefault(project_key, {})[repo.casefold()] = item
+
+    existing = {(r["ado_project"].casefold(), r["ado_repo"].casefold()): r
                 for r in (load_repos(cfg.repos_csv) if os.path.exists(cfg.repos_csv) else [])}
     rows, pipelines = [], []
     projects = [p["name"] for p in ado.projects()]
     if args.project:
-        projects = [p for p in projects if p in args.project]
+        requested = {p.casefold() for p in args.project}
+        projects = [p for p in projects if p.casefold() in requested]
+        projects.extend(name for key, name in reported_project_names.items()
+                        if key in requested and name.casefold() not in
+                        {project.casefold() for project in projects})
+    else:
+        known = {project.casefold() for project in projects}
+        projects.extend(name for key, name in reported_project_names.items() if key not in known)
 
     for project in projects:
         log.info("Project: %s", project)
@@ -77,19 +119,35 @@ def run(args, context: MigrationContext) -> int:
                 "variable_groups": len(d.get("variableGroups") or []),
                 "disabled": d.get("queueStatus") == "disabled",
             })
-        for r in ado.repositories(project):
-            old = existing.pop((project, r["name"]), {})
+        api_repos = {r["name"].casefold(): r for r in ado.repositories(project)}
+        project_reports = reported_by_project.get(project.casefold(), {})
+        missing_from_api = project_reports.keys() - api_repos.keys()
+        if missing_from_api:
+            log.info("Using inventory-report fallback for %d repo(s) in %s",
+                     len(missing_from_api), project)
+        repo_names = list(dict.fromkeys([*project_reports, *api_repos]))
+        for repo_key in repo_names:
+            report_row = project_reports.get(repo_key, {})
+            r = api_repos.get(repo_key) or {
+                "id": "",
+                "name": report_row.get("repo") or report_row.get("ado_repo") or repo_key,
+                "defaultBranch": "",
+                "size": report_repo_size(report_row),
+            }
+            repo_name = r["name"]
+            old = existing.pop((project.casefold(), repo_name.casefold()), {})
             rows.append({
                 "wave": old.get("wave", ""),
                 "ado_project": project,
-                "ado_repo": r["name"],
-                "gh_repo": old.get("gh_repo") or gh_repo_name(r["name"]),
+                "ado_repo": repo_name,
+                "gh_repo": old.get("gh_repo") or gh_repo_name(repo_name),
                 "gh_visibility": old.get("gh_visibility") or "private",
                 "gh_teams": old.get("gh_teams", ""),
                 "ado_repo_id": r["id"],
                 "ado_default_branch": (r.get("defaultBranch") or "").removeprefix("refs/heads/"),
                 "size_bytes": r.get("size", 0),
-                "pipelines": per_repo.get(r["id"], 0) + per_repo.get(r["name"], 0),
+                "pipelines": (per_repo.get(r["id"], 0) + per_repo.get(repo_name, 0)
+                              or report_pipeline_count(report_row)),
                 "notes": old.get("notes", ""),
             })
     # Keep rows of projects not scanned this time (e.g. with --project)
