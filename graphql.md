@@ -1,7 +1,10 @@
 # Run GraphQL test
 
 ```bash
+# GH_TOKEN=
+# ADO_PAT=
 source .env
+export GH_TOKEN
 GH_ORG='kpn-tech'
 GH_REPO='Scheduler-copy'
 ADO_PROJECT=Nena
