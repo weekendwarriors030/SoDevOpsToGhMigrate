@@ -19,7 +19,7 @@ STEPS = {
     3: ("Generate secrets.json", generate_secrets.run),
     4: ("Migrate variables & secrets", migrate_variables.run),
     5: ("Placeholder workflows", placeholder_workflows.run),
-    6: ("Create Azure Pipelines for GitHub repos", create_ado_pipelines.run),
+    6: ("Rewire or create Azure Pipelines for GitHub repos", create_ado_pipelines.run),
     7: ("Grant GitHub teams repository access", add_teams_to_repos.run),
     8: ("Validate", validate.run),
 }

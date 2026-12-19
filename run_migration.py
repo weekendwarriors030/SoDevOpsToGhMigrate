@@ -1,5 +1,5 @@
 """Run the ADO -> GitHub migration (steps 1-8) for a wave, with a pause to fill in secrets.
-Step 6 creates Azure Pipelines in each repo's source project for migrated GitHub repos.
+Step 6 rewires or creates Azure Pipelines in each repo's source project.
 Step 7 applies repository access for existing GitHub teams from output/ado/repos.csv.
 
     python run_migration.py --wave 1                  # all steps
@@ -56,8 +56,8 @@ def parse_args() -> tuple[Namespace, ArgumentParser]:
                         help="skip the step 4 pause and any unfilled secrets")
     parser.add_argument("--direct", action="store_true",
                         help="commit golden-path workflows to the default branch without a pull request")
-    parser.add_argument("--branch", help="branch for Azure Pipelines (default: ADO_PIPELINE_BRANCH or master)")
-    parser.add_argument("--yaml-path", help="override the Azure Pipelines YAML path for selected repos")
+    parser.add_argument("--branch", help="branch override when creating or cloning Azure Pipelines")
+    parser.add_argument("--yaml-path", help="YAML path override when creating or cloning YAML pipelines")
     args = parser.parse_args()
     return args, parser
 

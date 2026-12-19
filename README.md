@@ -13,7 +13,7 @@ Application code lives under `app/`. Azure DevOps and GitHub clients, configurat
 | 3 | Exports variable groups and pipeline variables to `output/ado/secrets.json`, with placeholders for secrets. |
 | 4 | Creates GitHub variables, secrets, and environments. |
 | 5 | Creates GitHub Actions workflows for ADO pipelines. |
-| 6 | Creates missing Azure Pipelines for the migrated GitHub repos. |
+| 6 | Rewires, clones, or creates Azure Pipelines for the migrated GitHub repos. |
 | 7 | Grants existing GitHub teams repo access with `gh ado2gh add-team-to-repo`. |
 | 8 | Validates repos, branches, commits, variables, secrets, and workflows. |
 
@@ -45,17 +45,17 @@ Run `python run_migration.py --help` for all options, including workflow setting
 ```powershell
 python -m venv .venv; .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-winget install GitHub.cli                 # needed for steps 1, 2 and 8
+winget install GitHub.cli
 gh extension install github/gh-ado2gh
 # fill in .env (template: .env.example)
 copy mapping.example.json mapping.json    # optional, see "Variable routing"
 ```
 
-For step 6, set `ADO_GITHUB_SERVICE_CONNECTION_ID` in `.env`. Pipelines are always created in
-each repo's source ADO project. The branch defaults to `master`; the YAML path defaults to
-`azure-pipelines.yml` at the repo root. Set `ADO_PIPELINE_BRANCH` or `ADO_PIPELINE_YAML_PATH`
-if your repos use different values. The ADO PAT needs permission to create pipelines and use
-the shared GitHub service connection.
+For step 6, set `ADO_GITHUB_SERVICE_CONNECTION_ID` in `.env`. The ADO PAT needs permission
+to create and edit pipelines in the source project, use the shared GitHub service connection,
+and grant clones access to the source pipeline's variable groups and environments.
+Fresh YAML pipelines use `az pipelines create`, which requires the Azure CLI and its
+`azure-devops` extension. Rewiring uses the GitHub CLI's `ado2gh` extension.
 
 Configure [team access](#step-7-team-access) in `output/ado/repos.csv` before running step 7. The GitHub token needs to see the teams and administer the target repositories.
 
@@ -172,17 +172,31 @@ It also works like this:
 
 With `--trigger`, each placeholder runs once (it only echoes a message), so it shows up with a run in the **Actions** tab; this also works for placeholders that already exist. Replace the job steps with the real pipeline later. Pipelines that build repos outside Azure Repos (e.g. GitHub-hosted) aren't in `output/ado/repos.csv` and are skipped.
 
-**Step 6 (Azure Pipelines)** gets the existing build definitions once per ADO project and
-skips a repo if its source project already has a pipeline connected to the GitHub repo. With
-`OVERWRITE_PIPELINE=true` (the default), it runs `az pipelines create` with the configured
-service connection, branch, and YAML path. With `OVERWRITE_PIPELINE=false`, it clones each
-matching TfsGit pipeline by the original ADO repo ID or name, points the clone at the resolved
-GitHub repo, and copies the source pipeline's variable-group and environment pipeline permissions. Environment approvals and
-checks remain attached to the existing environments. The source pipeline remains in place.
-An explicit `--yaml-path` overrides the cloned definition's YAML path; otherwise the source path is kept.
-The `yaml_file` column in `output/ado/pipelines.csv` and `output/progress/step6_report.csv` records that path, or `classic`.
-The first pipeline creation can queue a run, so make sure its referenced variable groups and
-other protected resources are present and authorized.
+**Step 6 (Azure Pipelines)** lists build definitions once per selected ADO project.
+
+| Setting | Existing pipeline in the source project | Action |
+|---|---|---|
+| `OVERWRITE_PIPELINE=true` (default) | Azure Repos pipeline | Rewire each matching source definition by ID with `gh ado2gh rewire-pipeline`. |
+| `true` | Only pipelines already connected to the target GitHub repo | Rewire those definitions by ID using the configured service connection. |
+| `false` | Azure Repos pipeline | Create a new clone of each source definition on every invocation and copy its variable-group and environment grants. |
+| Either | No pipeline eligible for the selected action | Create one fresh YAML pipeline for the GitHub repo. |
+
+Rewiring keeps the pipeline ID and existing YAML path. Clones use the source branch and YAML
+path unless you pass `--branch` or `--yaml-path`. Fresh pipelines use `ADO_PIPELINE_BRANCH`
+(default `master`) and `ADO_PIPELINE_YAML_PATH` (default `azure-pipelines.yml`), with the same
+CLI overrides. Fresh creation can queue a first build. Step 6 writes definition IDs and YAML
+paths to `output/progress/step6_report.csv`.
+
+To preview one repo directly, supply its source name and its final GitHub target name.
+Use `--overwrite` to test rewiring or `--no-overwrite` to test cloning. Omit `--ado-repo`
+and the overwrite flag to call the fresh creation function directly.
+
+```sh
+python test_create_pipeline.py --project Software --ado-repo billing --gh-repo software-billing --no-overwrite --dry-run
+python test_create_pipeline.py --project Software --gh-repo software-billing --dry-run
+```
+
+Remove `--dry-run` to apply the operation. The standalone script prints its result as JSON.
 
 **Step 8 (validation)** checks per repo:
 - the GitHub repo exists;

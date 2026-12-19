@@ -1,16 +1,14 @@
 """Create Azure Pipelines for the migrated GitHub repositories.
 
-Loads existing build definitions once per ADO project, skips any pipeline already connected
-to the GitHub repo, and creates missing pipelines. The ADO project is always the repo's source
-project.
+Match existing build definitions within the repo's source ADO project.
 
 Configuration:
   ADO_GITHUB_SERVICE_CONNECTION_ID  shared GitHub service connection ID (required)
-  ADO_PIPELINE_BRANCH               branch to build (default: master)
+  ADO_PIPELINE_BRANCH               branch to build (default: main)
   ADO_PIPELINE_YAML_PATH            path to the pipeline YAML file (default: azure-pipelines.yml)
-  OVERWRITE_PIPELINE                true creates a fresh pipeline; false clones each source TfsGit
-                                    pipeline to GitHub and copies variable-group and environment
-                                    pipeline permissions
+  OVERWRITE_PIPELINE                true rewires existing pipelines in place (default).
+                                    false clones each source Azure Repos pipeline with its
+                                    resource grants. Without a source, create a new YAML pipeline.
 
 Usage:
     python run_migration.py --steps 6 --wave 1 --dry-run
@@ -26,53 +24,49 @@ import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from datetime import datetime
 from urllib.parse import quote
+from uuid import uuid4
+
+from requests.exceptions import RequestException
 
 from ..ado_client import AdoClient
-from ..cli_helpers import write_report
+from ..cli_helpers import run_ado2gh, write_report
+from ..config import Config
 from ..http import ApiError, _check, _request
 from ..logging_config import log
 from ..migration_context import MigrationContext
 from ..naming import github_repo_key
 from ..output import step_report
-from ..secret_files import write_json_file
 
 API_VERSION = "7.1"
 PERMISSIONS_API_VERSION = "7.1-preview.1"
 PERMISSION_READ_WORKERS = 5
 
 
-def existing_github_pipelines(definitions: list[dict], gh_org: str) -> dict[str, list[dict]]:
-    """Index all GitHub-backed build definitions in one ADO project listing."""
-    found: dict[str, list[dict]] = {}
+def matching_pipelines(definitions: list[dict], project: str, row: dict,
+                       gh_org: str) -> tuple[list[dict], list[dict]]:
+    """Find the original Azure Repos definitions and those already wired to the target."""
+    sources, targets = [], []
+    source_id = row.get("ado_repo_id")
+    source_name = row["ado_repo"].casefold()
+    qualified_name = f"{project}/{row['ado_repo']}".casefold()
+    target = f"{gh_org}/{row['gh_repo']}".casefold()
     for definition in definitions:
         repository = definition.get("repository") or {}
-        if (repository.get("type") or "").casefold() not in {"github", "githubenterprise"}:
-            continue
-        key = (github_repo_key(repository.get("name", ""), gh_org)
-               or github_repo_key(repository.get("url", ""), gh_org))
-        if key:
-            found.setdefault(key, []).append(definition)
-    return found
-
-
-def source_pipelines(ado: AdoClient, definitions: list[dict], project: str,
-                     ado_repo_id: str, ado_repo_name: str) -> list[dict]:
-    """Load the full TfsGit definitions associated with one source repo."""
-    matches = []
-    for summary in definitions:
-        repository = summary.get("repository") or {}
-        if (repository.get("type") or "").casefold() != "tfsgit":
-            continue
-        repo_id = repository.get("id")
-        same_repo = (str(repo_id) == str(ado_repo_id) if ado_repo_id and repo_id
-                     else (repository.get("name") or "").split("/")[-1].casefold()
-                     == ado_repo_name.casefold())
-        if not same_repo:
-            continue
-        matches.append(ado.build_definition(project, int(summary["id"])))
-    return matches
+        kind = (repository.get("type") or "").casefold()
+        if kind == "tfsgit":
+            repo_id = repository.get("id")
+            if source_id and repo_id:
+                matches = str(repo_id).casefold() == str(source_id).casefold()
+            else:
+                matches = (repository.get("name") or "").casefold() in {source_name, qualified_name}
+            if matches:
+                sources.append(definition)
+        elif kind in {"github", "githubenterprise"}:
+            key = github_repo_key(repository.get("url") or repository.get("name", ""), gh_org)
+            if key == target:
+                targets.append(definition)
+    return sources, targets
 
 
 def pipeline_yaml_file(definition: dict) -> str:
@@ -84,7 +78,7 @@ def pipeline_yaml_file(definition: dict) -> str:
 def variable_groups(definition: dict) -> list[dict]:
     """Return unique variable group references from a build definition."""
     groups: dict[str, dict] = {}
-    for group in definition.get("variableGroups", []):
+    for group in definition.get("variableGroups") or []:
         group_id = group.get("id")
         if group_id is None:
             raise ApiError(f"Definition contains a variable group without an id: {group!r}")
@@ -150,6 +144,8 @@ def clone_definition(ado: AdoClient, project: str, source: dict, new_name: str,
                      yaml_path: str | None = None) -> dict:
     """Clone a TfsGit definition, retargeting the clone to its migrated GitHub repo."""
     body = deepcopy(source)
+    for key in ("id", "revision", "_links", "uri", "url"):
+        body.pop(key, None)
     body["name"] = new_name
     body["repository"] = {
         "id": gh_repo,
@@ -163,14 +159,18 @@ def clone_definition(ado: AdoClient, project: str, source: dict, new_name: str,
             "apiUrl": github_api_url,
         },
     }
-    # Match the GitHub trigger defaults used by `az pipelines create`.
-    body["triggers"] = [
-        {"settingsSourceType": 2, "triggerType": 2},
-        {"forks": {"enabled": "true", "allowSecrets": "false"},
-         "settingsSourceType": 2, "triggerType": "pullRequest"},
-    ]
-    if yaml_path:
-        body.setdefault("process", {})["yamlFilename"] = yaml_path
+    if source["process"].get("yamlFilename"):
+        # Keep source trigger overrides and schedules. Register missing GitHub YAML triggers.
+        triggers = body.get("triggers") or []
+        kinds = {str(t.get("triggerType")).casefold() for t in triggers}
+        if kinds.isdisjoint({"2", "4", "continuousintegration", "batchedcontinuousintegration"}):
+            triggers.append({"settingsSourceType": 2, "triggerType": 2})
+        if kinds.isdisjoint({"64", "pullrequest"}):
+            triggers.append({"forks": {"enabled": "true", "allowSecrets": "false"},
+                             "settingsSourceType": 2, "triggerType": "pullRequest"})
+        body["triggers"] = triggers
+        if yaml_path:
+            body["process"]["yamlFilename"] = yaml_path
     url = f"{ado.base}/{quote(project)}/_apis/build/definitions"
     response = _check(_request(
         ado.s,
@@ -188,7 +188,7 @@ def clone_definition(ado: AdoClient, project: str, source: dict, new_name: str,
 
 def clone_groups_for_source(ado: AdoClient, project: str, source: dict, source_id: int,
                             permissions: dict[str, dict]) -> list[dict]:
-    """Find groups granted to a pipeline or explicitly referenced by its definition."""
+    """Find restricted groups that explicitly authorize the source pipeline."""
     for reference in variable_groups(source):
         key = str(reference["id"])
         if key not in permissions:
@@ -202,9 +202,8 @@ def clone_groups_for_source(ado: AdoClient, project: str, source: dict, source_i
                     if item.get("authorized")
                 },
             }
-    return [group for key, group in permissions.items()
-            if str(source_id) in group["authorized_pipeline_ids"]
-            or key in {str(item["id"]) for item in variable_groups(source)}]
+    return [group for group in permissions.values()
+            if not group["all_pipelines"] and str(source_id) in group["authorized_pipeline_ids"]]
 
 
 def env_bool(name: str, default: bool) -> bool:
@@ -225,6 +224,73 @@ def github_web_base(api_url: str) -> str:
     if base == "https://api.github.com":
         return "https://github.com"
     return base
+
+
+def create_pipeline(cfg: Config, project: str, gh_repo: str, *, branch: str | None = None,
+                    yaml_path: str | None = None, dry_run: bool = False) -> dict:
+    """Create one GitHub-backed YAML pipeline and return its step 6 report fields."""
+    branch = branch or os.getenv("ADO_PIPELINE_BRANCH", "").strip() or "main"
+    yaml_path = yaml_path or os.getenv("ADO_PIPELINE_YAML_PATH", "").strip() or "azure-pipelines.yml"
+    name = f"{gh_repo}-{uuid4().hex[:12]}"
+    command = ["az", "pipelines", "create", "--name", name,
+               "--repository", f"{github_web_base(cfg.gh_api_url)}/{cfg.gh_org}/{gh_repo}",
+               "--repository-type", "github", "--branch", branch, "--yml-path", yaml_path,
+               "--service-connection", cfg.ado_github_service_connection_id,
+               "--org", cfg.ado_org_url, "--project", project, "--output", "json"]
+    fields = {"pipeline_name": name, "pipeline_id": "", "yaml_file": yaml_path}
+    if dry_run:
+        return {**fields, "status": "dry-run", "detail": shlex.join(command)}
+
+    command[0] = shutil.which("az") or "az"
+    env = {**os.environ, "AZURE_DEVOPS_EXT_PAT": cfg.ado_pat,
+           "AZURE_DEVOPS_EXT_GITHUB_PAT": cfg.gh_token}
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, env=env,
+                                encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return {**fields, "status": "failed", "detail": str(exc)}
+    if result.returncode:
+        return {**fields, "status": "failed", "detail": command_error(result)}
+    try:
+        payload = json.loads(result.stdout)
+        # A queued first build has its own ID and nests the pipeline under "definition".
+        definition = payload.get("definition", payload)
+        fields["pipeline_id"] = str(int(definition["id"]))
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return {**fields, "status": "failed",
+                "detail": f"az reported creation of {name} but returned no pipeline definition ID"}
+    return {**fields, "status": "created", "detail": ""}
+
+
+def command_error(result: subprocess.CompletedProcess) -> str:
+    return (result.stderr.strip() or result.stdout.strip()
+            or f"Command exited with code {result.returncode}")
+
+
+def rewire_pipeline(cfg: Config, project: str, gh_repo: str, definition: dict, *,
+                    dry_run: bool) -> dict:
+    """Point an existing definition at GitHub in place, preserving its ID and YAML path."""
+    pipeline_id = str(definition["id"])
+    fields = {"pipeline_name": definition["name"], "pipeline_id": pipeline_id,
+              "yaml_file": pipeline_yaml_file(definition)}
+    command = ["rewire-pipeline", "--ado-org", cfg.ado_org, "--ado-team-project", project,
+               "--ado-pipeline-id", pipeline_id, "--github-org", cfg.gh_org,
+               "--github-repo", gh_repo, "--service-connection-id", cfg.ado_github_service_connection_id,
+               "--target-api-url", cfg.gh_api_url]
+    if dry_run:
+        # The extension's own --dry-run temporarily rewires the pipeline and queues a build.
+        return {**fields, "status": "dry-run", "detail": shlex.join(["gh", "ado2gh", *command])}
+    try:
+        result = run_ado2gh(cfg, command)
+    except OSError as exc:
+        return {**fields, "status": "failed", "detail": str(exc)}
+    if result.returncode:
+        return {**fields, "status": "failed", "detail": command_error(result)}
+    # The extension can exit successfully after an HTTP error prevented the update.
+    for line in (result.stdout + "\n" + result.stderr).splitlines():
+        if "skipping pipeline rewiring" in line.casefold():
+            return {**fields, "status": "failed", "detail": line.strip()}
+    return {**fields, "status": "rewired", "detail": ""}
 
 
 def copy_environment_permissions(ado: AdoClient, project: str,
@@ -265,7 +331,7 @@ def copy_environment_permissions(ado: AdoClient, project: str,
             add_pipeline_permission(ado, project, "environment", environment_id, clone_ids)
             log.info("Authorized %d cloned pipeline(s) for environment %s (#%s)",
                      len(clone_ids), environment.get("name", environment_id), environment_id)
-        except ApiError as exc:
+        except (ApiError, RequestException) as exc:
             message = (f"Environment {environment.get('name', environment_id)} "
                        f"(#{environment_id}) permission failed: {exc}")
             for clone_id in clone_ids:
@@ -275,212 +341,157 @@ def copy_environment_permissions(ado: AdoClient, project: str,
     return failures
 
 
-def run(args, context: MigrationContext) -> int:
-    cfg = context.cfg
-    service_connection_id = cfg.ado_github_service_connection_id
-    branch = args.branch or os.getenv("ADO_PIPELINE_BRANCH", "master").strip() or "master"
-    yaml_path = (args.yaml_path or os.getenv("ADO_PIPELINE_YAML_PATH", "azure-pipelines.yml").strip()
-                 or "azure-pipelines.yml")
+def clone_pipeline(cfg: Config, ado: AdoClient, project: str, gh_repo: str, source: dict, *,
+                   branch: str, yaml_path: str | None, dry_run: bool) -> dict:
+    """Create a distinct GitHub-backed copy and retain the source definition."""
+    source_id = source["id"]
+    name = f"{source['name']}_gh_{source_id}_{uuid4().hex[:12]}"
+    target = f"{cfg.gh_org}/{gh_repo}"
+    source_yaml = source["process"].get("yamlFilename")
+    fields = {"pipeline_name": name, "pipeline_id": "",
+              "yaml_file": (yaml_path or source_yaml) if source_yaml else "classic"}
+    if dry_run:
+        return {**fields, "status": "dry-run",
+                "detail": f"Clone {source['name']} (#{source_id}) as {name} for {target} on {branch}"}
 
-    overwrite_pipeline = env_bool("OVERWRITE_PIPELINE", default=True)
-    az_cli = shutil.which("az") if overwrite_pipeline else None
-    if overwrite_pipeline and not az_cli:
-        raise SystemExit("Azure CLI 'az' was not found on PATH")
+    cloned = clone_definition(ado, project, source, name, target, branch,
+                              cfg.ado_github_service_connection_id,
+                              f"{cfg.gh_api_url.rstrip('/')}/repos/{target}",
+                              github_web_base(cfg.gh_api_url), yaml_path)
+    fields["pipeline_id"] = str(int(cloned["id"]))
+    if fields["pipeline_id"] == str(source_id):
+        raise ApiError(f"ADO returned the original definition ID #{source_id} when creating {name}")
+    repository = cloned.get("repository") or {}
+    key = github_repo_key(repository.get("url") or repository.get("name", ""), cfg.gh_org)
+    if ((repository.get("type") or "").casefold() not in {"github", "githubenterprise"}
+            or key != target.casefold()):
+        return {**fields, "status": "failed",
+                "detail": f"Clone #{cloned['id']} points at {repository.get('name')!r}, expected {target}"}
+    return {**fields, "status": "created", "detail": ""}
 
-    selected = context.selected
-    ado = context.ado
 
-    # The ADO project stays the repo's source project. List definitions once per project.
-    projects = sorted({row["ado_project"] for row in selected})
-    definitions_by_project = {project: ado.build_definitions(project) for project in projects}
-    by_project = {project: existing_github_pipelines(definitions_by_project[project], cfg.gh_org)
-                  for project in projects}
-    permissions_by_project: dict[str, dict[str, dict]] = {}
-    env = {
-        **os.environ,
-        "AZURE_DEVOPS_EXT_PAT": cfg.ado_pat,
-        "AZURE_DEVOPS_EXT_GITHUB_PAT": cfg.gh_token,
-    }
+def copy_clone_permissions(ado: AdoClient, project: str, by_group: dict[int, list[int]],
+                           by_source: dict[int, list[int]], reports: dict[int, dict]) -> None:
+    """Batch grants per resource, recording failures against the affected clones."""
+    def record_error(clone_id: int, message: str) -> None:
+        row = reports[clone_id]
+        row["status"] = "failed"
+        row["detail"] = "; ".join(filter(None, [row["detail"], message]))
+        log.error("Clone #%s: %s", clone_id, message)
+
+    for group_id, clone_ids in by_group.items():
+        try:
+            add_pipeline_permission(ado, project, "variablegroup", group_id, clone_ids)
+        except (ApiError, RequestException) as exc:
+            for clone_id in clone_ids:
+                record_error(clone_id, f"Variable group #{group_id} permission failed: {exc}")
+
+    try:
+        failures = copy_environment_permissions(ado, project, by_source)
+    except (ApiError, RequestException) as exc:
+        for clone_id in reports:
+            record_error(clone_id, f"Could not inspect environment permissions: {exc}")
+    else:
+        for clone_id, messages in failures.items():
+            for message in messages:
+                record_error(clone_id, message)
+
+
+def create_pipelines(cfg: Config, ado: AdoClient, project: str, repos: list[dict], *,
+                     overwrite: bool | None = None, branch: str | None = None,
+                     yaml_path: str | None = None, dry_run: bool = False) -> list[dict]:
+    """Create or rewire pipelines for selected repos in one Azure DevOps project."""
+    if overwrite is None:
+        overwrite = env_bool("OVERWRITE_PIPELINE", default=True)
+    try:
+        definitions = [dict(item) for item in ado.build_definitions(project)]
+    except (ApiError, RequestException) as exc:
+        detail = f"Could not list pipeline definitions in {project}: {exc}"
+        log.error(detail)
+        return [{"ado_project": project, "ado_repo": repo["ado_repo"], "gh_repo": repo["gh_repo"],
+                 "pipeline_name": "", "pipeline_id": "", "yaml_file": "", "status": "failed",
+                 "detail": detail} for repo in repos]
+    permissions = None
+    by_group: dict[int, list[int]] = {}
+    by_source: dict[int, list[int]] = {}
+    clone_reports: dict[int, dict] = {}
     report = []
-    clone_ids_by_group: dict[tuple[str, int], list[int]] = {}
-    clone_ids_by_source: dict[str, dict[int, list[int]]] = {}
-    clone_rows: dict[int, int] = {}
-    for row in selected:
-        project, ado_repo, gh_repo = row["ado_project"], row["ado_repo"], row["gh_repo"]
-        report_repo = {"ado_project": project, "ado_repo": ado_repo, "gh_repo": gh_repo}
-        key = f"{cfg.gh_org}/{gh_repo}".casefold()
-        existing = by_project[project].get(key, [])
-        if existing:
-            names = ", ".join(f"{d.get('name', '(unnamed)')} (#{d.get('id')})" for d in existing)
-            yaml_files = []
-            for definition in existing:
-                # The project listing can omit process details; fetch the definition if needed.
-                if not (definition.get("process") or {}).get("type"):
-                    definition = ado.build_definition(project, int(definition["id"]))
-                yaml_files.append(pipeline_yaml_file(definition))
-            log.info("[exists] %s/%s already has pipeline(s): %s", project, gh_repo, names)
-            report.append({**report_repo, "pipeline_name": names,
-                           "pipeline_id": ";".join(str(d.get("id", "")) for d in existing),
-                           "yaml_file": ";".join(yaml_files),
-                           "status": "exists", "detail": "GitHub repo already has an ADO pipeline"})
-            continue
-
-        if overwrite_pipeline:
-            pipeline_name = f"{gh_repo}-{datetime.now().strftime('%H%M%S')}"
-            command = [az_cli, "pipelines", "create", "--name", pipeline_name,
-                       "--repository", f"https://github.com/{cfg.gh_org}/{gh_repo}",
-                       "--repository-type", "github", "--branch", branch,
-                       "--yml-path", yaml_path, "--service-connection", service_connection_id,
-                       "--org", cfg.ado_org_url, "--project", project]
-            if args.dry_run:
-                detail = shlex.join(command)
-                log.info("[dry-run] %s", detail)
-                status, pipeline_id = "dry-run", ""
-            else:
-                log.info("Creating pipeline for %s/%s as %s", project, gh_repo, pipeline_name)
-                result = subprocess.run(command, capture_output=True, text=True, env=env,
-                                        encoding="utf-8", errors="replace")
-                if result.returncode == 0:
-                    status, detail, pipeline_id = "created", "", ""
-                    try:
-                        output = json.loads(result.stdout)
-                        pipeline_id = str(output.get("id", ""))
-                    except (json.JSONDecodeError, AttributeError):
-                        pass
-                    by_project[project].setdefault(key, []).append(
-                        {"id": pipeline_id, "name": pipeline_name})
+    for repo in repos:
+        gh_repo = repo["gh_repo"]
+        row = {"ado_project": project, "ado_repo": repo["ado_repo"], "gh_repo": gh_repo}
+        sources, targets = matching_pipelines(definitions, project, repo, cfg.gh_org)
+        matches = (sources or targets) if overwrite else sources
+        results = []
+        target_repository = {"type": "GitHub", "name": f"{cfg.gh_org}/{gh_repo}"}
+        if not matches:
+            result = create_pipeline(cfg, project, gh_repo, branch=branch,
+                                     yaml_path=yaml_path, dry_run=dry_run)
+            results.append(result)
+            if overwrite and result["status"] == "created":
+                definitions.append({"id": int(result["pipeline_id"]), "name": result["pipeline_name"],
+                                    "process": {"type": 2, "yamlFilename": result["yaml_file"]},
+                                    "repository": target_repository})
+        for summary in matches:
+            definition = summary
+            source_id = int(summary["id"])
+            try:
+                if not definition.get("process") or (not overwrite and "revision" not in definition):
+                    definition = ado.build_definition(project, source_id)
+                if overwrite:
+                    result = rewire_pipeline(cfg, project, gh_repo, definition, dry_run=dry_run)
+                    if result["status"] == "rewired":
+                        summary["repository"] = target_repository
                 else:
-                    status = "failed"
-                    lines = [line for line in (result.stderr + "\n" + result.stdout).splitlines()
-                             if line.strip()]
-                    detail = lines[-1] if lines else f"az exited with code {result.returncode}"
-                    pipeline_id = ""
-                    log.error("[failed] %s/%s: %s", project, gh_repo, detail)
-            if status != "failed":
-                log.info("[%s] %s/%s pipeline %s", status, project, gh_repo, pipeline_name)
-            report.append({**report_repo, "pipeline_name": pipeline_name,
-                           "pipeline_id": pipeline_id, "yaml_file": yaml_path,
-                           "status": status, "detail": detail})
-            continue
+                    if permissions is None:
+                        permissions = project_variable_group_permissions(ado, project)
+                    groups = clone_groups_for_source(ado, project, definition, source_id, permissions)
+                    clone_branch = (branch or definition["repository"].get("defaultBranch")
+                                    or repo.get("ado_default_branch")
+                                    or os.getenv("ADO_PIPELINE_BRANCH", "").strip() or "master")
+                    result = clone_pipeline(cfg, ado, project, gh_repo, definition,
+                                            branch=clone_branch.removeprefix("refs/heads/"),
+                                            yaml_path=yaml_path, dry_run=dry_run)
+                    if dry_run and groups:
+                        result["detail"] += "; copy variable-group grants: " + ", ".join(
+                            group["name"] for group in groups)
+                    if result["status"] == "created":
+                        clone_id = int(result["pipeline_id"])
+                        clone_reports[clone_id] = row
+                        by_source.setdefault(source_id, []).append(clone_id)
+                        for group in groups:
+                            by_group.setdefault(group["id"], []).append(clone_id)
+            except (ApiError, RequestException, KeyError, ValueError) as exc:
+                result = {"pipeline_name": definition["name"], "pipeline_id": str(source_id) if overwrite else "",
+                          "yaml_file": pipeline_yaml_file(definition), "status": "failed", "detail": str(exc)}
+            results.append(result)
 
-        sources = source_pipelines(ado, definitions_by_project[project], project,
-                                   row.get("ado_repo_id", ""), ado_repo)
+        for result in results:
+            logger = log.error if result["status"] == "failed" else log.info
+            logger("[%s] %s/%s %s %s", result["status"], project, gh_repo,
+                   result["pipeline_name"], result["detail"])
+        for key in ("pipeline_name", "pipeline_id", "yaml_file"):
+            row[key] = ";".join(result[key] for result in results)
+        row["status"] = "failed" if any(r["status"] == "failed" for r in results) else results[0]["status"]
+        row["detail"] = "; ".join(r["detail"] for r in results if r["detail"])
+        report.append(row)
 
-        if not sources:
-            detail = ("OVERWRITE_PIPELINE=false requires at least one TfsGit pipeline "
-                      f"for source repo {ado_repo}")
-            log.warning("[failed] %s/%s: %s", project, gh_repo, detail)
-            report.append({**report_repo, "pipeline_name": "",
-                           "pipeline_id": "", "yaml_file": "", "status": "ok", "detail": detail})
-            continue
+    if clone_reports:
+        copy_clone_permissions(ado, project, by_group, by_source, clone_reports)
+    return report
 
-        if project not in permissions_by_project:
-            permissions_by_project[project] = project_variable_group_permissions(ado, project)
-        project_permissions = permissions_by_project[project]
-        branch_name = (row.get("ado_default_branch") or branch).removeprefix("refs/heads/")
-        gh_repo_key_name = f"{cfg.gh_org}/{gh_repo}"
-        api_url = f"{cfg.gh_api_url.rstrip('/')}/repos/{gh_repo_key_name}"
-        web_url = github_web_base(cfg.gh_api_url)
-        clone_names, clone_ids, clone_yaml_files, row_errors = [], [], [], []
-        report_index = len(report)
-        for source in sources:
-            source_id = int(source["id"])
-            clone_name = f"{source.get('name', ado_repo)}_gh_{source_id}"
-            groups = clone_groups_for_source(ado, project, source, source_id, project_permissions)
-            log.info("Source: %s (#%s) -> %s/%s", source.get("name", "(unnamed)"),
-                     source_id, cfg.gh_org, gh_repo)
-            for group in groups:
-                action = "already allowed for all pipelines" if group["all_pipelines"] else "authorize clone"
-                log.info("Variable group: %s (#%s) - %s", group["name"], group["id"], action)
-            if args.dry_run:
-                log.info("[dry-run] Would clone as %s, using branch %s", clone_name, branch_name)
-                clone_names.append(clone_name)
-                clone_yaml_files.append(args.yaml_path or pipeline_yaml_file(source))
-                continue
-            try:
-                cloned = clone_definition(ado, project, source, clone_name, gh_repo_key_name,
-                                          branch_name, service_connection_id, api_url, web_url,
-                                          args.yaml_path)
-                clone_id = int(cloned["id"])
-                clone_repository = cloned.get("repository") or {}
-                cloned_key = (github_repo_key(clone_repository.get("name", ""), cfg.gh_org)
-                              or github_repo_key(clone_repository.get("url", ""), cfg.gh_org))
-                if ((clone_repository.get("type") or "").casefold() not in
-                        {"github", "githubenterprise"} or cloned_key != key):
-                    raise ApiError(
-                        f"Clone #{clone_id} was created with repository "
-                        f"{clone_repository.get('type')!r}/{clone_repository.get('name')!r}, "
-                        f"expected GitHub/{gh_repo_key_name}"
-                    )
-                clone_names.append(clone_name)
-                clone_ids.append(clone_id)
-                # Cloning preserves the source process unless an explicit path overrides it.
-                clone_yaml_files.append(args.yaml_path or pipeline_yaml_file(source))
-                clone_rows[clone_id] = report_index
-                clone_ids_by_source.setdefault(project, {}).setdefault(source_id, []).append(clone_id)
-                by_project[project].setdefault(key, []).append(
-                    {"id": clone_id, "name": clone_name})
-                for group in groups:
-                    if not group["all_pipelines"]:
-                        clone_ids_by_group.setdefault((project, group["id"]), []).append(clone_id)
-                log.info("Created pipeline %s (#%s) in project %s", clone_name, clone_id, project)
-            except (ApiError, KeyError, ValueError) as exc:
-                row_errors.append(f"{source.get('name', source_id)}: {exc}")
-                log.error("Failed to clone pipeline #%s for %s/%s: %s", source_id,
-                          project, gh_repo, exc)
 
-        status = "failed" if row_errors else ("dry-run" if args.dry_run else "created")
-        detail = "; ".join(row_errors)
-        report.append({**report_repo,
-                       "pipeline_name": ";".join(clone_names),
-                       "pipeline_id": ";".join(str(i) for i in clone_ids),
-                       "yaml_file": ";".join(clone_yaml_files),
-                       "status": status, "detail": detail})
+def run(args, context: MigrationContext) -> int:
+    by_project: dict[str, list[dict]] = {}
+    for row in context.selected:
+        by_project.setdefault(row["ado_project"], []).append(row)
 
-    if not overwrite_pipeline and not args.dry_run:
-        group_names = {
-            (project, group_id): group["name"]
-            for project, groups in permissions_by_project.items()
-            for group_id, group in ((int(key), value) for key, value in groups.items())
-        }
-        for (project, group_id), pipeline_ids in clone_ids_by_group.items():
-            try:
-                add_pipeline_permission(ado, project, "variablegroup", group_id, pipeline_ids)
-                log.info("Authorized %d cloned pipeline(s) for variable group %s (#%s)",
-                         len(pipeline_ids), group_names.get((project, group_id), str(group_id)),
-                         group_id)
-            except ApiError as exc:
-                name = group_names.get((project, group_id), str(group_id))
-                log.error("Could not authorize cloned pipeline(s) for variable group %s (#%s): %s",
-                          name, group_id, exc)
-                for pipeline_id in pipeline_ids:
-                    row_index = clone_rows[pipeline_id]
-                    report[row_index]["status"] = "failed"
-                    previous = report[row_index]["detail"]
-                    message = f"Variable group {name} (#{group_id}) permission failed: {exc}"
-                    report[row_index]["detail"] = f"{previous}; {message}" if previous else message
-    if not overwrite_pipeline and not args.dry_run:
-        for project, source_clones in clone_ids_by_source.items():
-            try:
-                environment_failures = copy_environment_permissions(ado, project, source_clones)
-            except ApiError as exc:
-                log.error("Could not inspect environment permissions in project %s: %s", project, exc)
-                environment_failures = {
-                    clone_id: [f"Could not inspect environment permissions: {exc}"]
-                    for clones in source_clones.values()
-                    for clone_id in clones
-                }
-            for clone_id, messages in environment_failures.items():
-                row_index = clone_rows[clone_id]
-                report[row_index]["status"] = "failed"
-                previous = report[row_index]["detail"]
-                message = "; ".join(messages)
-                report[row_index]["detail"] = f"{previous}; {message}" if previous else message
-
+    report = []
+    for project, repos in by_project.items():
+        report.extend(create_pipelines(context.cfg, context.ado, project, repos, branch=args.branch,
+                                       yaml_path=args.yaml_path, dry_run=args.dry_run))
     write_report(step_report(6), report,
                  ["ado_project", "ado_repo", "gh_repo", "pipeline_name", "pipeline_id",
                   "yaml_file", "status", "detail"])
     failures = sum(item["status"] == "failed" for item in report)
-    log.info("Done: %d repos, %d failed%s", len(selected), failures,
-             " (dry run)" if args.dry_run else "")
+    log.info("Done: %d repos, %d failed%s", len(report), failures, " (dry run)" if args.dry_run else "")
     return 1 if failures else 0
