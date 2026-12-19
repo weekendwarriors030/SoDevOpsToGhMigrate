@@ -110,8 +110,10 @@ class AdoClient:
             for key in [key for key in self._cache if key[:4] == prefix]:
                 del self._cache[key]
 
-    def build_definitions(self, project: str) -> list[dict]:
+    def build_definitions(self, project: str, *, include_latest_builds: bool = False) -> list[dict]:
         params = {"api-version": ADO_API, "includeAllProperties": "true"}
+        if include_latest_builds:
+            params["includeLatestBuilds"] = "true"
         return self._paged(f"{self.base}/{quote(project)}/_apis/build/definitions", params)
 
     def latest_successful_builds(self, project: str, definition_ids: list[int]) -> dict[int, dict]:

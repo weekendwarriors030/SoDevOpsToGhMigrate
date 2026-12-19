@@ -145,7 +145,7 @@ def inventory_pipelines(ado: AdoClient, project: str) -> tuple[list[dict], list[
     pipelines = []
     failures = {}
     per_repo = Counter()
-    for definition in ado.build_definitions(project): # Pass includeLatestCompleted=true for last_completed
+    for definition in ado.build_definitions(project, include_latest_builds=True):
         repo = definition.get("repository") or {}
         per_repo[repo.get("id") or repo.get("name")] += 1
         last_completed = definition.get("latestCompletedBuild") or {}
