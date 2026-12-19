@@ -7,9 +7,11 @@ import logging
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 from .config import Config
 from .logging_config import log
+from .output import LOGS
 
 
 def banner(text: str) -> None:
@@ -31,7 +33,8 @@ def setup_logging() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)-7s %(message)s")
 
 
-def write_report(path: str, rows: list[dict], fields: list[str]) -> None:
+def write_report(path: str | Path, rows: list[dict], fields: list[str]) -> None:
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
@@ -51,7 +54,7 @@ def gh_cli() -> str:
     raise SystemExit("gh CLI not found. Install it (winget install GitHub.cli) or set GH_CLI_PATH")
 
 
-def run_ado2gh(cfg: Config, args: list[str], *, cwd: str = "logs") -> subprocess.CompletedProcess:
+def run_ado2gh(cfg: Config, args: list[str], *, cwd: str | Path = LOGS) -> subprocess.CompletedProcess:
     """Run 'gh ado2gh <args>' with tokens passed through the environment (never on the cmdline)."""
     env = {**os.environ, "ADO_PAT": cfg.ado_pat, "GH_PAT": cfg.gh_token, "GH_TOKEN": cfg.gh_token}
     os.makedirs(cwd, exist_ok=True)  # GEI writes its *.octoshift.log files to the cwd

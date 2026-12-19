@@ -24,7 +24,6 @@ class Config:
     gh_org: str
     gh_token: str
     gh_api_url: str
-    repos_csv: str
     ado_github_service_connection_id: str
     gh_repo_project_prefix: bool = False
 
@@ -47,7 +46,6 @@ def load_config(env_file: str = ".env") -> Config:
         gh_org=require_env("GH_ORG").rstrip("/").split("/")[-1],
         gh_token=require_env("GH_TOKEN"),
         gh_api_url=os.getenv("GH_API_URL") or "https://api.github.com",
-        repos_csv=os.getenv("REPOS_CSV") or "repos.csv",
         ado_github_service_connection_id=os.getenv("ADO_GITHUB_SERVICE_CONNECTION_ID", "").strip(),
         gh_repo_project_prefix=Config.flag("GH_REPO_PROJECT_PREFIX", False),
     )

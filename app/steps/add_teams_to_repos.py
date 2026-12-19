@@ -9,6 +9,7 @@ from ..http import ApiError
 from ..logging_config import log
 from ..migration_context import MigrationContext
 from ..naming import github_team_role
+from ..output import REPOS, step_report
 
 REPORT_FIELDS = ["team_slug", "team_name", "role", "ado_project", "ado_repo", "gh_repo",
                  "status", "detail"]
@@ -26,7 +27,7 @@ def plan_grants(context: MigrationContext) -> list[dict]:
         source = f"{repo['ado_project']}/{repo['ado_repo']}"
         target = repo["gh_repo"]
         if not target or target_counts[target.casefold()] > 1:
-            raise ValueError(f"{source} needs a unique GitHub repo name in repos.csv")
+            raise ValueError(f"{source} needs a unique GitHub repo name in {REPOS}")
 
         slugs = (value.strip().casefold() for value in repo["gh_teams"].split(";"))
         for slug in dict.fromkeys(filter(None, slugs)):
@@ -49,7 +50,7 @@ def run(args, context: MigrationContext) -> int:
 
     if not grants:
         log.info("No team grants for the selected repos. Enter team slugs under gh_teams in %s.",
-                 cfg.repos_csv)
+                 REPOS)
     failures = 0
     for grant in grants:
         repo, team, role = grant["gh_repo"], grant["team_name"], grant["role"]
@@ -68,6 +69,6 @@ def run(args, context: MigrationContext) -> int:
                                                        status, team, cfg.gh_org, repo, role, detail)
         grant.update(status=status, detail=detail)
 
-    write_report(args.report or "step7_report.csv", grants, REPORT_FIELDS)
+    write_report(step_report(7), grants, REPORT_FIELDS)
     log.info("Done: %d team/repo grants, %d failed", len(grants), failures)
     return 1 if failures else 0

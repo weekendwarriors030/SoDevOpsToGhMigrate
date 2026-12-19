@@ -1,7 +1,7 @@
 """Migrate the git repos of a wave to GitHub with GEI (gh ado2gh migrate-repo).
 
 Repos that already exist in GitHub are skipped, so re-running a wave is safe.
-Each migration's log is saved in logs/step2_<repo>.log.
+Each migration's log is saved in output/logs/step2_<repo>.log.
 
 Usage:
     python run_migration.py --steps 2 --wave 1 --dry-run
@@ -12,10 +12,9 @@ Usage:
 
 from __future__ import annotations
 
-import os
-
 from requests.exceptions import RequestException
 
+from .. import output
 from ..cli_helpers import run_ado2gh, write_report
 from ..http import ApiError
 from ..logging_config import log
@@ -24,7 +23,7 @@ from ..migration_context import MigrationContext
 
 def run(args, context: MigrationContext) -> int:
     cfg, gh, rows = context.cfg, context.gh, context.selected
-    os.makedirs("logs", exist_ok=True)
+    output.LOGS.mkdir(parents=True, exist_ok=True)
 
     report = []
     pending: set[str] = set()
@@ -52,9 +51,8 @@ def run(args, context: MigrationContext) -> int:
         else:
             log.info("Migrating %s ...", name)
             result = run_ado2gh(cfg, cmd)
-            with open(os.path.join("logs", f"step2_{target_repo}.log"), "w",
-                      encoding="utf-8") as f:
-                f.write(result.stdout + result.stderr)
+            log_path = output.LOGS / f"step2_{target_repo}.log"
+            log_path.write_text(result.stdout + result.stderr, encoding="utf-8")
             if result.returncode == 0:
                 pending.add(target_repo.casefold())
                 status, detail = "verifying", ""
@@ -82,6 +80,6 @@ def run(args, context: MigrationContext) -> int:
                 log.error("[failed] %s: %s", row["gh_repo"], missing_detail)
 
     failures = sum(row["status"] == "failed" for row in report)
-    write_report(args.report or "step2_report.csv", report, ["ado_project", "ado_repo", "gh_repo", "status", "detail"])
+    write_report(output.step_report(2), report, ["ado_project", "ado_repo", "gh_repo", "status", "detail"])
     log.info("Done: %d repos, %d failed%s", len(rows), failures, " (dry run)" if args.dry_run else "")
     return 1 if failures else 0

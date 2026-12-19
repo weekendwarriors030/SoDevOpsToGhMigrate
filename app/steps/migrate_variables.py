@@ -25,6 +25,7 @@ import subprocess
 from collections import defaultdict
 from dataclasses import dataclass, field
 
+from .. import output
 from ..ado_client import AdoClient
 from ..cli_helpers import ask, banner, write_report
 from ..github_client import GhClient
@@ -137,7 +138,7 @@ def add_variables(plan: Plan, source: str, variables: dict, targets: list[Target
                 continue
             if is_secret and value is None:
                 plan.note(source, ado_name, t.label(), name, kind, "skipped",
-                          "secret value missing; fill it in secrets.json")
+                          f"secret value missing; fill it in {output.SECRETS}")
                 continue
             if value in (None, ""):
                 plan.note(source, ado_name, t.label(), name, kind, "skipped",
@@ -305,7 +306,7 @@ def plan_config(context: MigrationContext, args) -> dict:
                     repos[i] = next(iter(targets))
     return {
         "mapping": mapping,
-        "secrets": read_json_file(args.secrets_file, "secrets file"),
+        "secrets": read_json_file(output.SECRETS, "secrets file"),
         "default_linked_target": default_linked,
         "org_visibility": org_visibility,
         "force_listed_secrets": cfg.flag("SECRETS_FILE_FORCES_SECRET", True),
@@ -376,7 +377,7 @@ def placeholders_in_file(path: str) -> list[str]:
 def secrets_pause(args, context: MigrationContext) -> None:
     """Always stop before step 4 so secrets.json can be edited; re-read and check it on every
     'continue'."""
-    path = os.path.abspath(args.secrets_file)
+    path = os.path.abspath(output.SECRETS)
     first = True
     while True:
         try:
@@ -435,17 +436,17 @@ def run(args, context: MigrationContext) -> int:
     missing = sorted({f"{r['source']} -> {r['ado_variable']}" for r in plan.report
                       if r["detail"].startswith("secret value missing")})
     if missing:
-        log.warning("MANUAL STEP: %d secret(s) still need a value in secrets.json "
-                    "(\"<SECRET - enter value manually>\"):", len(missing))
+        log.warning("MANUAL STEP: %d secret(s) still need a value in %s "
+                    "(\"<SECRET - enter value manually>\"):", len(missing), output.SECRETS)
         for m in missing:
             log.warning("  %s", m)
         if not args.dry_run and not args.allow_missing_secrets:
             log.error("Stopped before changing anything. Fill in the secrets and run again, or use "
                       "--allow-missing-secrets to skip them.")
-            write_report(args.report or "step4_report.csv", plan.report, REPORT_FIELDS)
+            write_report(output.step_report(4), plan.report, REPORT_FIELDS)
             return 2
     failures = execute(plan, gh)
-    write_report(args.report or "step4_report.csv", plan.report, REPORT_FIELDS)
+    write_report(output.step_report(4), plan.report, REPORT_FIELDS)
     skipped = sum(1 for r in plan.report if r["status"] in ("skipped", "conflict"))
     log.info("Done: %d planned, %d skipped/conflicts, %d failed%s", len(plan.items), skipped,
              failures, " (dry run)" if args.dry_run else "")

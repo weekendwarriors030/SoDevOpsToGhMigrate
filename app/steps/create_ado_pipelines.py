@@ -35,6 +35,7 @@ from ..http import ApiError, _check, _request
 from ..logging_config import log
 from ..migration_context import MigrationContext
 from ..naming import github_repo_key
+from ..output import step_report
 from ..secret_files import write_json_file
 
 API_VERSION = "7.1"
@@ -476,7 +477,7 @@ def run(args, context: MigrationContext) -> int:
                 message = "; ".join(messages)
                 report[row_index]["detail"] = f"{previous}; {message}" if previous else message
 
-    write_report(args.report or "step6_report.csv", report,
+    write_report(step_report(6), report,
                  ["ado_project", "ado_repo", "gh_repo", "pipeline_name", "pipeline_id",
                   "yaml_file", "status", "detail"])
     failures = sum(item["status"] == "failed" for item in report)

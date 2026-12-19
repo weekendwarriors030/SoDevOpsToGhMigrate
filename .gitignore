@@ -10,6 +10,7 @@ pipelines.csv
 *.bak
 
 # Run output
+/output/
 step*_report.csv
 logs/
 *.octoshift*.log

@@ -9,6 +9,7 @@ from ..cli_helpers import banner
 from ..config import Config
 from ..github_client import GhClient
 from ..migration_context import MigrationContext
+from ..output import step_report
 from . import (add_teams_to_repos, create_ado_pipelines, generate_secrets, inventory,
                migrate_repos, migrate_variables, placeholder_workflows, validate)
 
@@ -59,7 +60,7 @@ def steps(n: int, args: Namespace, cfg: Config, all_rows: list[dict], selected: 
     if not code or (n == 3 and args.dry_run):
         return
     if n == 8:
-        raise SystemExit(f"\nValidation found problems - see {args.report or 'step8_report.csv'}.")
+        raise SystemExit(f"\nValidation found problems - see {step_report(8)}.")
     remaining = ",".join(str(step) for step in args.steps if step >= n)
     raise SystemExit(f"\nStep {n} failed (exit code {code}) - stopped. "
                      f"Fix the problem and resume with --steps {remaining}.")

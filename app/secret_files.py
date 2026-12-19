@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 
 from .logging_config import log
 
@@ -39,7 +40,7 @@ def placeholder_secret_entries(data: dict) -> list[tuple[str, str, str]]:
     return missing
 
 
-def read_json_file(path: str, label: str = "") -> dict:
+def read_json_file(path: str | Path, label: str = "") -> dict:
     """Read a JSON object; absent or empty optional files resolve to an empty object."""
     if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
         if label:
@@ -50,8 +51,9 @@ def read_json_file(path: str, label: str = "") -> dict:
     return json.loads(text) if text.strip() else {}
 
 
-def write_json_file(path: str, data: dict) -> None:
+def write_json_file(path: str | Path, data: dict) -> None:
     """Write formatted UTF-8 JSON with a final newline."""
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
         f.write("\n")

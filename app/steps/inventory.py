@@ -1,12 +1,13 @@
 """Inventory: list every ADO repo and pipeline.
 
 Writes:
-  logs/inventory-*/  CSV reports from gh ado2gh inventory-report.
-  repos.csv      one row per ADO repo. Edit 'wave', 'gh_repo', 'gh_visibility' and 'gh_teams'
+  output/ado/inventory/  raw CSV reports from gh ado2gh inventory-report.
+  output/logs/           logs from each inventory-report invocation.
+  output/ado/repos.csv   one row per ADO repo. Edit 'wave', 'gh_repo', 'gh_visibility' and 'gh_teams'
                  to plan the migration. Re-running keeps your edits and adds new repos.
-  pipelines.csv  one row per ADO pipeline (informational).
-  failed_pipelines_report.json  definitions and build details for pipelines whose latest run failed.
-  team_repos.csv GitHub team slugs and roles.
+  output/ado/pipelines.csv  one row per ADO pipeline (informational).
+  output/ado/failed_pipelines_report.json  definitions and build details for pipelines whose latest run failed.
+  output/ado/team_repos.csv  GitHub team slugs and roles.
 
 Usage:
     python run_migration.py --steps 1
@@ -25,6 +26,7 @@ from collections import Counter
 from pathlib import Path
 from urllib.parse import quote
 
+from .. import output
 from ..ado_client import AdoClient
 from ..cli_helpers import run_ado2gh, write_report
 from ..config import Config
@@ -60,8 +62,8 @@ def read_inventory_rows(directory: Path) -> list[dict] | None:
         return list(reader)
 
 
-def cached_inventory_rows(logs: Path, prefix: str) -> list[dict] | None:
-    markers = logs.glob(f"{prefix}*/.complete")
+def cached_inventory_rows(prefix: str) -> list[dict] | None:
+    markers = output.INVENTORY.glob(f"{prefix}*/.complete")
     try:
         marker = max(markers, key=os.path.getmtime, default=None)
         if marker is None:
@@ -79,34 +81,37 @@ def cached_inventory_rows(logs: Path, prefix: str) -> list[dict] | None:
 
 
 def run_inventory_report(cfg: Config, projects: list[str]) -> tuple[int, list[dict]]:
-    logs = Path("logs")
-    logs.mkdir(exist_ok=True)
+    output.INVENTORY.mkdir(parents=True, exist_ok=True)
     scopes = {project.casefold(): project for project in projects} or {None: None}
     repo_rows = []
     for project_key, project in scopes.items():
         scope = json.dumps([cfg.ado_org.casefold(), project_key]).encode("utf-8")
         prefix = f"inventory-{hashlib.sha256(scope).hexdigest()[:24]}-"
-        rows = cached_inventory_rows(logs, prefix)
+        rows = cached_inventory_rows(prefix)
         if rows is not None:
             repo_rows.extend(rows)
             continue
 
-        cwd = Path(tempfile.mkdtemp(prefix=prefix, dir=logs))
+        archive = Path(tempfile.mkdtemp(prefix=prefix, dir=output.INVENTORY))
+        cwd = output.LOGS / archive.name
+        cwd.mkdir(parents=True, exist_ok=True)
         cmd = ["inventory-report", "--ado-org", cfg.ado_org]
         if project is not None:
             cmd += ["--ado-team-project", project]
         log.info("Running gh ado2gh inventory-report for %s in %s", project or cfg.ado_org, cwd)
-        result = run_ado2gh(cfg, cmd, cwd=str(cwd))
+        result = run_ado2gh(cfg, cmd, cwd=cwd)
         log_path = cwd / "inventory-report.log"
         log_path.write_text(result.stdout + result.stderr, encoding="utf-8")
+        for report in cwd.glob("*.csv"):
+            report.replace(archive / report.name)
         if result.returncode != 0:
             log.error("gh ado2gh inventory-report failed (exit code %d). See %s",
                       result.returncode, log_path)
             return result.returncode, repo_rows
 
-        rows = read_inventory_rows(cwd)
+        rows = read_inventory_rows(archive)
         if rows is not None:
-            (cwd / ".complete").touch()
+            (archive / ".complete").touch()
             repo_rows.extend(rows)
     return 0, repo_rows
 
@@ -199,7 +204,7 @@ def run(args, context: MigrationContext) -> int:
             reported_by_project.setdefault(project_key, {})[repo.casefold()] = item
 
     existing = {(r["ado_project"].casefold(), r["ado_repo"].casefold()): r
-                for r in (load_repos(cfg.repos_csv) if os.path.exists(cfg.repos_csv) else [])}
+                for r in (load_repos(output.REPOS) if output.REPOS.exists() else [])}
     rows, pipelines, failed_pipelines = [], [], []
     projects = [p["name"] for p in ado.projects()]
     if args.project:
@@ -269,11 +274,12 @@ def run(args, context: MigrationContext) -> int:
         r["notes"] = "; ".join(flags)
 
     rows.sort(key=lambda r: (r["ado_project"].lower(), r["ado_repo"].lower()))
-    save_repos(cfg.repos_csv, rows)
-    write_report("pipelines.csv", pipelines, PIPELINE_FIELDS)
-    write_json_file("failed_pipelines_report.json", {"pipelines": failed_pipelines})
-    log.info("Wrote failed_pipelines_report.json: %d failed pipelines", len(failed_pipelines))
-    log.info("Wrote %s: %d repos (%d already have a wave), %d pipelines", cfg.repos_csv,
+    save_repos(output.REPOS, rows)
+    write_report(output.ADO / "pipelines.csv", pipelines, PIPELINE_FIELDS)
+    failure_report = output.ADO / "failed_pipelines_report.json"
+    write_json_file(failure_report, {"pipelines": failed_pipelines})
+    log.info("Wrote %s: %d failed pipelines", failure_report, len(failed_pipelines))
+    log.info("Wrote %s: %d repos (%d already have a wave), %d pipelines", output.REPOS,
              len(rows), sum(1 for r in rows if r["wave"]), len(pipelines))
     for r in rows:
         if "CHECK:" in r["notes"]:
@@ -286,6 +292,6 @@ def run(args, context: MigrationContext) -> int:
     team_rows = [{"team_slug": team["slug"], "team_name": team["name"],
                   "role": github_team_role(team["name"])}
                  for team in sorted(teams, key=lambda team: team["name"].casefold())]
-    write_report(args.team_map, team_rows, ["team_slug", "team_name", "role"])
-    log.info("Next: fill in the 'wave' and 'gh_teams' columns in %s", cfg.repos_csv)
+    write_report(output.ADO / "team_repos.csv", team_rows, ["team_slug", "team_name", "role"])
+    log.info("Next: fill in the 'wave' and 'gh_teams' columns in %s", output.REPOS)
     return 0

@@ -4,20 +4,21 @@ from __future__ import annotations
 
 import argparse
 import csv
-import os
+from pathlib import Path
 
 REPO_FIELDS = ["wave", "ado_project", "ado_repo", "gh_repo", "gh_visibility", "gh_teams", "ado_repo_id",
                "ado_default_branch", "size_bytes", "pipelines", "notes"]
 
 
-def load_repos(path: str) -> list[dict]:
-    if not os.path.exists(path):
+def load_repos(path: str | Path) -> list[dict]:
+    if not Path(path).exists():
         raise SystemExit(f"{path} not found - run run_migration.py --steps 1 first")
     with open(path, encoding="utf-8-sig", newline="") as f:
         return [{k: (v or "").strip() for k, v in row.items()} for row in csv.DictReader(f)]
 
 
-def save_repos(path: str, rows: list[dict]) -> None:
+def save_repos(path: str | Path, rows: list[dict]) -> None:
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=REPO_FIELDS, extrasaction="ignore")
         writer.writeheader()

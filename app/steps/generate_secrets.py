@@ -1,4 +1,4 @@
-"""Generate secrets.json from Azure DevOps for the selected repos.
+"""Generate output/ado/secrets.json from Azure DevOps for the selected repos.
 
 Exports every variable of the pipelines that build the selected repos, plus the variable
 groups of their projects, with their values. ADO secret values can't be read through the API,
@@ -10,7 +10,7 @@ The previous file is saved as <file>.<timestamp>.bak.
 
 Usage:
     python run_migration.py --steps 3 --wave 1
-    python run_migration.py --steps 3 --all --output other.json
+    python run_migration.py --steps 3 --all
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from datetime import datetime
 
 from ..logging_config import log
 from ..migration_context import MigrationContext
+from ..output import SECRETS
 from ..repo_index import RepoIndex
 from ..secret_files import (SECRET_PLACEHOLDER, placeholder_secret_entries, read_json_file,
                             split_secret_entry, write_json_file)
@@ -44,7 +45,7 @@ def merge(existing: dict, key: str, ado_vars: dict, all_secret: bool, stats: dic
 
 
 def run(args, context: MigrationContext) -> int:
-    output = args.secrets_file
+    output = SECRETS
     index = RepoIndex(context.selected)
 
     data = read_json_file(output)

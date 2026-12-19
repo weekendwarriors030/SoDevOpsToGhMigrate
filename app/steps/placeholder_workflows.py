@@ -24,7 +24,7 @@ step 6 after the pull request is merged.
 Run it after step 4. Pipelines that already have a workflow with the same name are skipped.
 Before starting, the golden paths are checked in GOLDEN_PATH_REPO; a missing one is treated as
 "no golden path" instead of creating workflows that would fail.
-Dry runs write previews to logs/step5_<repo>_<file>.yml.
+Dry runs write previews to output/gh/workflows/step5_<repo>_<file>.yml.
 
 .env settings (all optional):
     GOLDEN_PATH_REPO=pipeline-templates    repo with the reusable workflows (same org)
@@ -44,6 +44,7 @@ import os
 import re
 from urllib.parse import quote
 
+from .. import output
 from ..ado_client import AdoClient
 from ..cli_helpers import write_report
 from ..github_client import GhClient
@@ -110,7 +111,7 @@ def env_lines(used: dict[str, bool], variables: set[str], secrets: set[str],
         elif in_vars:
             lines.append(f"{prefix}{name}: ${{{{ vars.{name} }}}}")
         else:
-            lines.append(f"{indent}# {name}: not found in GitHub - run step 4 / check secrets.json")
+            lines.append(f"{indent}# {name}: not found in GitHub - run step 4 / check {output.SECRETS.as_posix()}")
     return lines
 
 
@@ -295,8 +296,7 @@ def run(args, context: MigrationContext) -> int:
     cfg, ado, gh = context.cfg, context.ado, context.gh
     selected = context.selected
     index = RepoIndex(selected)
-    secrets_file = read_json_file(args.secrets_file)
-    os.makedirs("logs", exist_ok=True)
+    secrets_file = read_json_file(output.SECRETS)
 
     templates_repo = os.getenv("GOLDEN_PATH_REPO") or "pipeline-templates"
     templates_ref = os.getenv("GOLDEN_PATH_REF") or "main"
@@ -385,9 +385,9 @@ def run(args, context: MigrationContext) -> int:
             entry["type"] = kind
 
             if args.dry_run:
-                preview = os.path.join("logs", f"step5_{repo}_{os.path.basename(path)}")
-                with open(preview, "w", encoding="utf-8", newline="\n") as f:
-                    f.write(content)
+                output.WORKFLOW_PREVIEWS.mkdir(parents=True, exist_ok=True)
+                preview = output.WORKFLOW_PREVIEWS / f"step5_{repo}_{os.path.basename(path)}"
+                preview.write_text(content, encoding="utf-8", newline="\n")
                 report.append({**entry, "status": "dry-run", "detail": detail})
                 log.info("[dry-run] %s -> %s/%s: %s (%s)", d["name"], repo, path, kind, detail)
                 continue
@@ -441,8 +441,8 @@ def run(args, context: MigrationContext) -> int:
             for path, _, entry in files:
                 report.append({**entry, "status": "failed", "detail": str(e)[:300]})
 
-    write_report(args.report or "step5_report.csv", report,
+    write_report(output.step_report(5), report,
                  ["ado_project", "pipeline", "gh_repo", "path", "type", "status", "detail"])
     log.info("Done: %d pipelines, %d failed%s", len(report), failures,
-             " (dry run, previews in logs/)" if args.dry_run else "")
+             f" (dry run, previews in {output.WORKFLOW_PREVIEWS})" if args.dry_run else "")
     return 1 if failures else 0

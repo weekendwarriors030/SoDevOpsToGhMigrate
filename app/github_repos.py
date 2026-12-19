@@ -14,6 +14,7 @@ import requests
 
 from .http import ApiError, _check, _request
 from .logging_config import log
+from .output import GH_REPOS
 
 
 PAGE_SIZE = 100
@@ -85,7 +86,9 @@ class OrganizationRepos:
         self.org = org
         self.session = session
         self.url = api_url.removesuffix("/v3") + "/graphql"
-        self.directory = Path(f"{quote(org.casefold(), safe='')}-gh-repos")
+        if org in {"", ".", ".."}:
+            raise ValueError(f"Invalid GitHub organization: {org!r}")
+        self.directory = GH_REPOS / quote(org.casefold(), safe="")
 
     def _query(self, query: str, **variables) -> dict:
         response = _check(_request(self.session, "POST", self.url, json={
@@ -135,7 +138,7 @@ class OrganizationRepos:
             rows = self._collect(count, use_cached_pages=(attempt == 0))
             if rows is not None:
                 with _atomic_writer(path) as stream:
-                    writer = csv.DictWriter(stream, fieldnames=FIELDS)
+                    writer = csv.DictWriter(stream, fieldnames=FIELDS, extrasaction="ignore")
                     writer.writeheader()
                     writer.writerows(rows)
                 log.info("Wrote %d GitHub repositories to %s", count, path)
