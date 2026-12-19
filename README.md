@@ -134,6 +134,10 @@ is reused while the count matches, so renames and metadata changes can remain st
 
 **Step 2 (GEI)** skips repos that already exist in GitHub, and empty ADO repos. Each repo's GEI log is saved in `output/logs/step2_<repo>.log`. Tokens are passed through the environment, never on the command line. You must be an org owner or have the migrator role.
 
+Step 2 runs up to 10 repository migrations concurrently. The first starts immediately, and
+subsequent launches are spaced at least one second apart. As each worker finishes, it takes
+the next repository in the queue. The step records each destination in `output/progress/step2_report.csv`.
+
 Set `GH_REPO_PROJECT_PREFIX=true` in `.env` to prefix every GitHub target with the GitHub-safe ADO project name. Use `--repo-suffix` to append a suffix to the GitHub target names for the run. For example, with the prefix enabled and `--repo-suffix=-test`, the `Billing Services` project's `api` target becomes `Billing-Services-api-test`. Use the same settings when resuming a run. Inventory checks the resolved targets and saves the editable base names in `output/ado/repos.csv`.
 
 **Step 3 (`output/ado/secrets.json`)** exports the pipelines of the selected repos and the variable groups of their projects. Each `Project/Group` and `Project/Pipeline` gets two blocks (see `secrets.example.json`):
