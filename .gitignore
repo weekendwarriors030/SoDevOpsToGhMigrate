@@ -6,6 +6,7 @@ secrets.json
 mapping.json
 repos.csv
 pipelines.csv
+/*-gh-repos/
 *.bak
 
 # Run output

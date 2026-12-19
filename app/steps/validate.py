@@ -33,7 +33,7 @@ def run(args, context: MigrationContext) -> int:
     present = []
     for r in selected:
         repo = r["gh_repo"]
-        exists = gh.repo(repo, refresh=True) is not None
+        exists = gh.repo_exists(repo)
         check(repo, "repo", exists, "" if exists else f"{cfg.gh_org}/{repo} not found")
         if not exists:
             continue

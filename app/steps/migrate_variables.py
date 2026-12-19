@@ -176,7 +176,7 @@ def build_plan(ado: AdoClient, gh: GhClient, cfg: dict, all_rows: list[dict],
     def usable(repo: str, source: str) -> bool:
         if repo not in wave_repos:
             return False  # handled when its own wave runs
-        if gh.repo(repo) is None:
+        if not gh.repo_exists(repo):
             plan.note(source, "*", f"repo:{repo}", "", "", "skipped",
                       f"GitHub repo {gh.org}/{repo} not found - run step 2 first")
             return False
@@ -226,7 +226,7 @@ def build_plan(ado: AdoClient, gh: GhClient, cfg: dict, all_rows: list[dict],
 
             if kind == "org":
                 visibility = m.get("visibility") or cfg["org_visibility"]
-                selected_repos = tuple(sorted(r for r in repos if gh.repo(r) is not None)) \
+                selected_repos = tuple(sorted(r for r in repos if gh.repo_exists(r))) \
                     if visibility == "selected" else ()
                 targets = [Target("org", visibility=visibility, repos=selected_repos)]
             else:

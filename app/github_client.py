@@ -10,6 +10,7 @@ from urllib.parse import quote
 import requests
 from nacl import encoding, public
 
+from .github_repos import OrganizationRepos
 from .http import _check, _request
 from .naming import slugify
 
@@ -26,6 +27,7 @@ class GhClient:
             "X-GitHub-Api-Version": "2022-11-28",
         })
         self._repos: dict[str, dict | None] = {}
+        self._repo_names: set[str] | None = None
         self._keys: dict[str, tuple[str, str]] = {}
         self._envs: set[tuple[str, str]] = set()
         self._workflows: dict[str, list[dict]] = {}
@@ -36,7 +38,18 @@ class GhClient:
     def _repo_path(self, repo: str) -> str:
         return f"/repos/{self.org}/{quote(repo)}"
 
+    def repo_names(self, *, refresh: bool = False) -> set[str]:
+        if self._repo_names is None or refresh:
+            self._repo_names = OrganizationRepos(self.api, self.org, self.s).load_names()
+        return self._repo_names
+
+    def repo_exists(self, repo: str) -> bool:
+        return repo.casefold() in self.repo_names()
+
     def repo(self, repo: str, refresh: bool = False) -> dict | None:
+        """Fetch full metadata for a repository present in the organization list."""
+        if repo.casefold() not in self.repo_names(refresh=refresh):
+            return None
         if refresh or repo not in self._repos:
             resp = self._call("GET", self._repo_path(repo))
             self._repos[repo] = None if resp.status_code == 404 else _check(resp).json()

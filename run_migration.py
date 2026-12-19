@@ -24,7 +24,7 @@ from app.cli_helpers import ask, banner, setup_logging
 from app.config import load_config
 from app.naming import github_repo_target
 from app.repositories import load_repos, select_repos
-from app.steps.steps import DEFAULT_STEPS, parse_steps, steps
+from app.steps import DEFAULT_STEPS, parse_steps, steps
 
 
 def selection_args(args) -> list[str]:

@@ -8,7 +8,7 @@ Application code lives under `app/`. Azure DevOps and GitHub clients, configurat
 
 | Step | What it does |
 |---|---|
-| 1 | Runs `gh ado2gh inventory-report` and writes `repos.csv`, `pipelines.csv`, and the GitHub team inventory (`team_repos.csv`). |
+| 1 | Runs `gh ado2gh inventory-report` and writes `repos.csv`, `pipelines.csv`, `failed_pipelines_report.json`, and the GitHub team inventory (`team_repos.csv`). |
 | 2 | Migrates Git repos with `gh ado2gh migrate-repo`. |
 | 3 | Exports variable groups and pipeline variables to `secrets.json`, with placeholders for secrets. |
 | 4 | Creates GitHub variables, secrets, and environments. |
@@ -77,9 +77,23 @@ Instead of `--wave N` you can select repos with `--repo name` or `--repo project
 ## repos.csv (the migration plan)
 
 Step 1 creates it and you edit it. Re-running step 1 keeps your edits and adds new repos.
-The CSVs from `gh ado2gh inventory-report` are saved under `logs/inventory-*` for each run.
+Step 1 reuses a successful `gh ado2gh inventory-report` for two hours after it finishes.
+Organization-wide reports and each `--project` have separate entries under `logs/inventory-*`.
+Step 1 refreshes ADO pipeline statuses and repository data for the scanned projects. It checks
+GitHub target names for those projects and checks for duplicate targets across the full plan.
 `pipelines.csv` includes a `yaml_file` column with the configured YAML path, or `classic` for
 designer pipelines. Step 6 writes the resulting or intended path to `step6_report.csv` as well.
+
+For each pipeline, `latest_run_status` shows its latest run across all branches. Once that run
+completes, `latest_run_result` and `latest_run_finished_at` show its outcome and finish time.
+`last_completed_result` stays visible while a new run is queued or running.
+
+If the latest run failed, `failed_build_url` opens that build in Azure DevOps. Inventory looks up
+the most recent successful finish time for those pipelines in batches of up to 100 per project.
+`last_succeeded_at` is blank if Azure DevOps has no retained success for a failed pipeline.
+It is also populated directly when the latest completed build succeeded.
+`failed_pipelines_report.json` contains the inventory row, full definition (including its build
+details and YAML path), and last successful build for each failure in the scanned projects.
 
 | Column | Meaning |
 |---|---|
@@ -91,6 +105,17 @@ designer pipelines. Step 6 writes the resulting or intended path to `step6_repor
 | `notes` | `CHECK:` warnings, e.g. duplicate GitHub names, empty repos, or the repo already existing in GitHub |
 
 All steps use this file to map ADO repos and pipelines to GitHub repos.
+
+GitHub repository existence checks share `{gh-org-slug}-gh-repos/{count}.csv`. Each step that
+needs the list requests the current count of organization-owned repositories visible to its token.
+A matching CSV supplies case-insensitive name lookups. If the count is new, GitHub returns
+pages of 100 repositories ordered by creation time, oldest first. Each page is cached for
+15 minutes. When a repository is created, full earlier pages can be reused while the growing tail is fetched.
+Step 2 verifies newly migrated repositories together against a fresh count.
+
+The CSV records the repository name, visibility, archive and fork flags, creation time, and URL.
+Team memberships and Actions run results require separate lookups and are omitted. The snapshot
+is reused while the count matches, so renames and metadata changes can remain stale.
 
 ## Step details
 

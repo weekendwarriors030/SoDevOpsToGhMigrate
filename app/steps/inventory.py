@@ -5,6 +5,7 @@ Writes:
   repos.csv      one row per ADO repo. Edit 'wave', 'gh_repo', 'gh_visibility' and 'gh_teams'
                  to plan the migration. Re-running keeps your edits and adds new repos.
   pipelines.csv  one row per ADO pipeline (informational).
+  failed_pipelines_report.json  definitions and build details for pipelines whose latest run failed.
   team_repos.csv GitHub team slugs and roles.
 
 Usage:
@@ -15,10 +16,16 @@ Usage:
 from __future__ import annotations
 
 import csv
+import hashlib
+import json
 import os
 import tempfile
+import time
 from collections import Counter
+from pathlib import Path
+from urllib.parse import quote
 
+from ..ado_client import AdoClient
 from ..cli_helpers import run_ado2gh, write_report
 from ..config import Config
 from ..http import ApiError
@@ -26,34 +33,81 @@ from ..logging_config import log
 from ..migration_context import MigrationContext
 from ..naming import github_repo_target, github_team_role, gh_repo_name
 from ..repositories import load_repos, save_repos
+from ..secret_files import write_json_file
+
+
+PIPELINE_FIELDS = [
+    "ado_project", "pipeline_id", "pipeline_name", "folder", "repo_type", "ado_repo",
+    "yaml_file", "variables", "variable_groups", "disabled", "latest_run_status",
+    "latest_run_result", "last_completed_result", "latest_run_finished_at",
+    "failed_build_url", "last_succeeded_at",
+]
+INVENTORY_REPORT_TTL_SECONDS = 2 * 60 * 60
+
+
+def read_inventory_rows(directory: Path) -> list[dict] | None:
+    path = directory / "repos.csv"
+    if not path.is_file():
+        log.warning("Missing inventory report %s", path)
+        return None
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream, strict=True)
+        columns = reader.fieldnames or []
+        if not ({"repo", "ado_repo"}.intersection(columns)
+                and {"teamproject", "ado_project"}.intersection(columns)):
+            log.warning("Missing repository columns in %s", path)
+            return None
+        return list(reader)
+
+
+def cached_inventory_rows(logs: Path, prefix: str) -> list[dict] | None:
+    markers = logs.glob(f"{prefix}*/.complete")
+    try:
+        marker = max(markers, key=os.path.getmtime, default=None)
+        if marker is None:
+            return None
+        age = time.time() - marker.stat().st_mtime
+        if not 0 <= age < INVENTORY_REPORT_TTL_SECONDS:
+            return None
+        rows = read_inventory_rows(marker.parent)
+    except (OSError, csv.Error, UnicodeError) as exc:
+        log.warning("Could not read cached inventory report: %s", exc)
+        return None
+    if rows is not None:
+        log.info("Reusing gh ado2gh inventory-report from %s", marker.parent)
+    return rows
 
 
 def run_inventory_report(cfg: Config, projects: list[str]) -> tuple[int, list[dict]]:
-    os.makedirs("logs", exist_ok=True)
-    report_dir = tempfile.mkdtemp(prefix="inventory-", dir="logs")
-    scopes = list(dict.fromkeys(projects)) or [None]
+    logs = Path("logs")
+    logs.mkdir(exist_ok=True)
+    scopes = {project.casefold(): project for project in projects} or {None: None}
     repo_rows = []
-    for i, project in enumerate(scopes, start=1):
-        cwd = os.path.join(report_dir, str(i)) if len(scopes) > 1 else report_dir
+    for project_key, project in scopes.items():
+        scope = json.dumps([cfg.ado_org.casefold(), project_key]).encode("utf-8")
+        prefix = f"inventory-{hashlib.sha256(scope).hexdigest()[:24]}-"
+        rows = cached_inventory_rows(logs, prefix)
+        if rows is not None:
+            repo_rows.extend(rows)
+            continue
+
+        cwd = Path(tempfile.mkdtemp(prefix=prefix, dir=logs))
         cmd = ["inventory-report", "--ado-org", cfg.ado_org]
         if project is not None:
             cmd += ["--ado-team-project", project]
         log.info("Running gh ado2gh inventory-report for %s in %s", project or cfg.ado_org, cwd)
-        result = run_ado2gh(cfg, cmd, cwd=cwd)
-        log_path = os.path.join(cwd, "inventory-report.log")
-        with open(log_path, "w", encoding="utf-8") as f:
-            f.write(result.stdout + result.stderr)
+        result = run_ado2gh(cfg, cmd, cwd=str(cwd))
+        log_path = cwd / "inventory-report.log"
+        log_path.write_text(result.stdout + result.stderr, encoding="utf-8")
         if result.returncode != 0:
             log.error("gh ado2gh inventory-report failed (exit code %d). See %s",
                       result.returncode, log_path)
             return result.returncode, repo_rows
 
-        inventory_csv = os.path.join(cwd, "repos.csv")
-        if os.path.isfile(inventory_csv):
-            with open(inventory_csv, encoding="utf-8-sig", newline="") as f:
-                repo_rows.extend(csv.DictReader(f))
-        else:
-            log.warning("gh ado2gh inventory-report did not create %s", inventory_csv)
+        rows = read_inventory_rows(cwd)
+        if rows is not None:
+            (cwd / ".complete").touch()
+            repo_rows.extend(rows)
     return 0, repo_rows
 
 
@@ -71,6 +125,61 @@ def report_pipeline_count(row: dict) -> int:
         return int(str(raw).replace(",", "").strip())
     except ValueError:
         return 0
+
+
+def build_web_url(ado: AdoClient, project: str, build: dict) -> str:
+    web = (build.get("_links") or {}).get("web") or {}
+    if web.get("href"):
+        return web["href"]
+    if build.get("id") is not None:
+        return f"{ado.base}/{quote(project, safe='')}/_build/results?buildId={build['id']}"
+    return build.get("url") or ""
+
+
+def inventory_pipelines(ado: AdoClient, project: str) -> tuple[list[dict], list[dict], Counter]:
+    pipelines = []
+    failures = {}
+    per_repo = Counter()
+    for definition in ado.build_definitions(project): # Pass includeLatestCompleted=true for last_completed
+        repo = definition.get("repository") or {}
+        per_repo[repo.get("id") or repo.get("name")] += 1
+        last_completed = definition.get("latestCompletedBuild") or {}
+        latest = definition.get("latestBuild") or last_completed
+        status = latest.get("status") or ""
+        finished = status == "completed"
+        result = (latest.get("result") or "") if finished else ""
+        if finished and not last_completed:
+            last_completed = latest
+        last_result = last_completed.get("result") or ""
+        last_success = last_completed if last_result == "succeeded" else None
+        row = {
+            "ado_project": project, "pipeline_id": definition["id"], "pipeline_name": definition["name"],
+            "folder": definition.get("path", ""), "repo_type": repo.get("type", ""),
+            "ado_repo": (repo.get("name") or "").split("/")[-1],
+            "yaml_file": (definition.get("process") or {}).get("yamlFilename") or "classic",
+            "variables": len(definition.get("variables") or {}),
+            "variable_groups": len(definition.get("variableGroups") or []),
+            "disabled": definition.get("queueStatus") == "disabled",
+            "latest_run_status": status, "latest_run_result": result,
+            "last_completed_result": last_result,
+            "latest_run_finished_at": latest.get("finishTime", "") if finished else "",
+            "failed_build_url": "",
+            "last_succeeded_at": (last_success or {}).get("finishTime", ""),
+        }
+        pipelines.append(row)
+        if result == "failed":
+            row["failed_build_url"] = build_web_url(ado, project, latest)
+            failures[definition["id"]] = {
+                "pipeline": row, "definition": definition, "last_successful_build": last_success,
+            }
+
+    missing_history = [pipeline_id for pipeline_id, failure in failures.items()
+                       if failure["last_successful_build"] is None]
+    for pipeline_id, success in ado.latest_successful_builds(project, missing_history).items():
+        failure = failures[pipeline_id]
+        failure["last_successful_build"] = success
+        failure["pipeline"]["last_succeeded_at"] = success.get("finishTime", "")
+    return pipelines, list(failures.values()), per_repo
 
 
 def run(args, context: MigrationContext) -> int:
@@ -91,7 +200,7 @@ def run(args, context: MigrationContext) -> int:
 
     existing = {(r["ado_project"].casefold(), r["ado_repo"].casefold()): r
                 for r in (load_repos(cfg.repos_csv) if os.path.exists(cfg.repos_csv) else [])}
-    rows, pipelines = [], []
+    rows, pipelines, failed_pipelines = [], [], []
     projects = [p["name"] for p in ado.projects()]
     if args.project:
         requested = {p.casefold() for p in args.project}
@@ -105,20 +214,9 @@ def run(args, context: MigrationContext) -> int:
 
     for project in projects:
         log.info("Project: %s", project)
-        definitions = ado.all_build_definitions(project)
-        per_repo = Counter()
-        for d in definitions:
-            repo = d.get("repository") or {}
-            per_repo[repo.get("id") or repo.get("name")] += 1
-            pipelines.append({
-                "ado_project": project, "pipeline_id": d["id"], "pipeline_name": d["name"],
-                "folder": d.get("path", ""), "repo_type": repo.get("type", ""),
-                "ado_repo": (repo.get("name") or "").split("/")[-1],
-                "yaml_file": (d.get("process") or {}).get("yamlFilename") or "classic",
-                "variables": len(d.get("variables") or {}),
-                "variable_groups": len(d.get("variableGroups") or []),
-                "disabled": d.get("queueStatus") == "disabled",
-            })
+        project_pipelines, project_failures, per_repo = inventory_pipelines(ado, project)
+        pipelines.extend(project_pipelines)
+        failed_pipelines.extend(project_failures)
         api_repos = {r["name"].casefold(): r for r in ado.repositories(project)}
         project_reports = reported_by_project.get(project.casefold(), {})
         missing_from_api = project_reports.keys() - api_repos.keys()
@@ -150,25 +248,31 @@ def run(args, context: MigrationContext) -> int:
                               or report_pipeline_count(report_row)),
                 "notes": old.get("notes", ""),
             })
-    # Keep rows of projects not scanned this time (e.g. with --project)
-    rows.extend(existing.values())
-
-    # Flag problems that would break later steps
-    targets = [github_repo_target(row, cfg.gh_repo_project_prefix, args.repo_suffix) for row in rows]
-    counts = Counter(target.casefold() for target in targets)
-    for r, target in zip(rows, targets):
+    for r in rows:
+        target = github_repo_target(r, cfg.gh_repo_project_prefix, args.repo_suffix)
         flags = [f for f in r["notes"].split("; ") if f and not f.startswith("CHECK:")]
-        if counts[target.casefold()] > 1:
-            flags.append("CHECK: duplicate gh_repo name, rename one")
         if str(r["size_bytes"]) == "0" and not r["ado_default_branch"]:
             flags.append("CHECK: empty repo, GEI can't migrate it")
-        if target and gh.repo(target) is not None:
+        if target and gh.repo_exists(target):
             flags.append("CHECK: GitHub repo already exists")
+        r["notes"] = "; ".join(flags)
+
+    # Target name collisions are global, including projects outside this scan.
+    rows.extend(existing.values())
+    targets = [github_repo_target(r, cfg.gh_repo_project_prefix, args.repo_suffix).casefold() for r in rows]
+    counts = Counter(targets)
+    duplicate_note = "CHECK: duplicate gh_repo name, rename one"
+    for r, target in zip(rows, targets):
+        flags = [f for f in r["notes"].split("; ") if f and f != duplicate_note]
+        if counts[target] > 1:
+            flags.append(duplicate_note)
         r["notes"] = "; ".join(flags)
 
     rows.sort(key=lambda r: (r["ado_project"].lower(), r["ado_repo"].lower()))
     save_repos(cfg.repos_csv, rows)
-    write_report("pipelines.csv", pipelines, list(pipelines[0]) if pipelines else ["ado_project"])
+    write_report("pipelines.csv", pipelines, PIPELINE_FIELDS)
+    write_json_file("failed_pipelines_report.json", {"pipelines": failed_pipelines})
+    log.info("Wrote failed_pipelines_report.json: %d failed pipelines", len(failed_pipelines))
     log.info("Wrote %s: %d repos (%d already have a wave), %d pipelines", cfg.repos_csv,
              len(rows), sum(1 for r in rows if r["wave"]), len(pipelines))
     for r in rows:

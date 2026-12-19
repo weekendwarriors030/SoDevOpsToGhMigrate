@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from copy import deepcopy
+from itertools import batched
 from urllib.parse import quote
 
 import requests
@@ -110,8 +111,23 @@ class AdoClient:
                 del self._cache[key]
 
     def build_definitions(self, project: str) -> list[dict]:
-        return self._paged(f"{self.base}/{quote(project)}/_apis/build/definitions",
-                           {"api-version": ADO_API, "includeAllProperties": "true"})
+        params = {"api-version": ADO_API, "includeAllProperties": "true"}
+        return self._paged(f"{self.base}/{quote(project)}/_apis/build/definitions", params)
+
+    def latest_successful_builds(self, project: str, definition_ids: list[int]) -> dict[int, dict]:
+        """Get the most recently finished successful build for each requested definition."""
+        url = f"{self.base}/{quote(project)}/_apis/build/builds"
+        successes = {}
+        for batch in batched(definition_ids, 100):
+            builds = self._paged(url, {
+                "api-version": ADO_API, "definitions": ",".join(map(str, batch)),
+                "statusFilter": "completed", "resultFilter": "succeeded",
+                "queryOrder": "finishTimeDescending", "maxBuildsPerDefinition": 1,
+                "$top": len(batch),
+            })
+            for build in builds:
+                successes.setdefault(build["definition"]["id"], build)
+        return successes
 
     def build_definition(self, project: str, definition_id: int) -> dict:
         return self._get(f"{quote(project)}/_apis/build/definitions/{definition_id}")
