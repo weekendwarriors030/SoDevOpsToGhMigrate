@@ -5,11 +5,12 @@ A toolchain that migrates repos, variables and secrets from Azure DevOps to GitH
 `run_migration.py` is the entry point for every migration step. Use `--steps` to run part of the migration and `--wave`, `--repo`, or `--all` to select repositories.
 
 Application code lives under `app/`. Azure DevOps and GitHub clients, configuration, repository helpers, and migration steps are in separate modules.
+The YAML templates used to generate step 5 workflows live in `yaml/`.
 
 | Step | What it does |
 |---|---|
 | 1 | Runs `gh ado2gh inventory-report` and writes `output/ado/repos.csv`, `output/ado/pipelines.csv`, `output/ado/failed_pipelines_report.json`, and the GitHub team inventory (`output/ado/team_repos.csv`). |
-| 2 | Migrates Git repos with `gh ado2gh migrate-repo`. |
+| 2 | Migrates Git repos with `gh ado2gh migrate-repo` and migrates blocking work-item policies. |
 | 3 | Exports variable groups and pipeline variables to `output/ado/secrets.json`, with placeholders for secrets. |
 | 4 | Creates GitHub variables, secrets, and environments. |
 | 5 | Creates GitHub Actions workflows for ADO pipelines. |
@@ -56,6 +57,21 @@ to create and edit pipelines in the source project, use the shared GitHub servic
 and grant clones access to the source pipeline's variable groups and environments.
 Fresh YAML pipelines use `az pipelines create`, which requires the Azure CLI and its
 `azure-devops` extension. Rewiring uses the GitHub CLI's `ado2gh` extension.
+
+Step 2 also migrates enabled, blocking Azure Repos work-item-linking policies. Set
+`AZURE_BOARDS_READ_TOKEN` to a separate PAT with Work Items read access. The migration
+adds the GitHub repository to the project's existing authorized Azure Boards connection,
+installs a workflow on the default branch, and creates a ruleset for the matching branches.
+The ADO PAT needs permission to manage GitHub connections; the GitHub token needs
+repository administration, Actions secrets, and workflow permissions. A project with
+multiple valid connections must have the target repository connected beforehand.
+The workflow requires the PR description to contain an accessible work-item URL or
+`AB#123`/`AB123` reference. It verifies the work item exists, not that Azure Boards has
+linked it to the PR. Existing PRs may need to be reopened or updated to run the check.
+Review `output/progress/step2_work_item_gates.csv` and dry-run
+previews before applying. GitHub Actions and rulesets must be available. The migration
+refuses to configure the check when an existing branch has a merge queue, because this
+check does not support `merge_group`; do not enable a merge queue without adapting it.
 
 Configure [team access](#step-7-team-access) in `output/ado/repos.csv` before running step 7. The GitHub token needs to see the teams and administer the target repositories.
 

@@ -1,0 +1,87 @@
+name: Azure Boards work item
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited]
+
+permissions: {}
+
+jobs:
+  check:
+    name: Azure Boards work item
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      AZURE_BOARDS_ORG_URL: {{ADO_ORG_URL}}
+      AZURE_BOARDS_READ_TOKEN: ${{ secrets.AZURE_BOARDS_READ_TOKEN }}
+    steps:
+      - name: Verify work item in pull request description
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          base = os.environ["AZURE_BOARDS_ORG_URL"].rstrip("/")
+          token = os.environ.get("AZURE_BOARDS_READ_TOKEN", "")
+          if not token:
+              sys.exit("AZURE_BOARDS_READ_TOKEN is not configured.")
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event_file:
+              description = json.load(event_file)["pull_request"].get("body") or ""
+
+          ids = set(re.findall(r"(?<![A-Za-z0-9_])AB#?([1-9][0-9]*)(?![A-Za-z0-9_])",
+                               description, flags=re.IGNORECASE))
+          origin = urllib.parse.urlsplit(base)
+          allowed = {(origin.netloc.lower(), origin.path.rstrip("/") + "/")}
+          if origin.hostname == "dev.azure.com" and origin.path.strip("/").count("/") == 0:
+              organization = urllib.parse.unquote(origin.path.strip("/"))
+              if re.fullmatch(r"[A-Za-z0-9-]+", organization):
+                  allowed.add((f"{organization.lower()}.visualstudio.com", "/"))
+          elif origin.hostname and origin.hostname.endswith(".visualstudio.com") and not origin.path.strip("/"):
+              organization = origin.hostname.removesuffix(".visualstudio.com")
+              allowed.add(("dev.azure.com", f"/{organization}/"))
+          for url in re.findall(r"https://[^\s<>()\"']+", description):
+              parsed = urllib.parse.urlsplit(url)
+              if not any(parsed.netloc.lower() == host and parsed.path.lower().startswith(prefix.lower())
+                         for host, prefix in allowed):
+                  continue
+              match = re.search(r"/_workitems/edit/([1-9][0-9]*)(?:/|$)", parsed.path,
+                                flags=re.IGNORECASE)
+              if match:
+                  ids.add(match.group(1))
+          if not ids:
+              sys.exit("Add an Azure Boards work item URL or AB#123 reference to the PR description.")
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          auth = base64.b64encode((":" + token).encode()).decode()
+          opener = urllib.request.build_opener(NoRedirect())
+          for item_id in sorted(ids, key=int):
+              request = urllib.request.Request(
+                  f"{base}/_apis/wit/workitems/{item_id}?api-version=7.1",
+                  headers={"Authorization": f"Basic {auth}", "Accept": "application/json"},
+              )
+              try:
+                  with opener.open(request, timeout=30) as response:
+                      item = json.load(response)
+              except urllib.error.HTTPError as error:
+                  status = error.code
+                  error.close()
+                  if status == 404:
+                      continue
+                  sys.exit(f"Azure Boards verification failed (HTTP {status}).")
+              except (urllib.error.URLError, TimeoutError, ValueError):
+                  sys.exit("Azure Boards verification failed; check connectivity and credentials.")
+              if item.get("id") == int(item_id):
+                  print("An accessible Azure Boards work item was found.")
+                  break
+          else:
+              sys.exit("No referenced Azure Boards work item was found.")
+          PY

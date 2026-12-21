@@ -1,0 +1,14 @@
+# Golden path '{{ARCHETYPE}}' for Azure DevOps pipeline {{PIPELINE_NAME}} (project {{PROJECT}}, pipeline id {{PIPELINE_ID}}).
+# Created by the migration tool. The build logic lives in the golden path.
+name: {{PIPELINE_NAME}}
+
+on:
+  push:
+    branches: [{{BRANCH}}]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    uses: {{USES}}{{PERMISSIONS}}{{INPUTS}}
+    secrets: inherit{{VARIABLES}}{{ENVIRONMENT}}

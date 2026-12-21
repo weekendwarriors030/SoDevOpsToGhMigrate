@@ -42,6 +42,7 @@ import base64
 import json
 import os
 import re
+from pathlib import Path
 from urllib.parse import quote
 
 from .. import output
@@ -65,6 +66,17 @@ GOLDEN_PERMISSIONS = {
     "dotnet-ci": {"contents": "read"},
 }
 PR_BRANCH = "migratie/golden-path"
+YAML_DIR = Path(__file__).resolve().parents[2] / "yaml"
+
+
+def _render_yaml_template(name: str, values: dict[str, str]) -> str:
+    content = (YAML_DIR / name).read_text(encoding="utf-8")
+    for key, value in values.items():
+        content = content.replace(f"{{{{{key}}}}}", value)
+    unresolved = re.search(r"\{\{[A-Z_]+\}\}", content)
+    if unresolved:
+        raise ValueError(f"Unresolved token in YAML template {name}: {unresolved.group()}")
+    return content
 
 
 # --------------------------------------------------------------------------- variables
@@ -166,64 +178,56 @@ def detect(gh: GhClient, repo: str, branch: str) -> tuple[str, dict, str]:
 def render_golden(project: str, d: dict, archetype: str, params: dict, uses: str,
                   branch: str, environment: str | None, used: dict[str, bool],
                   variables: set[str], secrets: set[str]) -> str:
-    lines = [
-        f"# Golden path '{archetype}' for Azure DevOps pipeline {json.dumps(d['name'])} "
-        f"(project {json.dumps(project)}, pipeline id {d['id']}).",
-        "# Created by the migration tool. The build logic lives in the golden path.",
-        f"name: {json.dumps(d['name'])}",
-        "",
-        "on:",
-        "  push:",
-        f"    branches: [{json.dumps(branch)}]",
-        "  pull_request:",
-        "  workflow_dispatch:",
-        "",
-        "jobs:",
-        "  build:",
-        f"    uses: {uses}",
-    ]
     perms = GOLDEN_PERMISSIONS.get(archetype)
+    permissions = ""
     if perms:
-        lines.append("    permissions:")
-        lines += [f"      {k}: {v}" for k, v in perms.items()]
+        permissions = "\n    permissions:\n" + "\n".join(
+            f"      {k}: {v}" for k, v in perms.items())
+    inputs = ""
     if params:
-        lines.append("    with:")
-        lines += [f"      {k}: {json.dumps(v)}" for k, v in params.items()]
-    lines.append("    secrets: inherit")
+        inputs = "\n    with:\n" + "\n".join(
+            f"      {k}: {json.dumps(v)}" for k, v in params.items())
+    variable_comment = ""
     if used:
-        lines.append("    # Variables/secrets of the ADO pipeline; add them to the golden path"
-                     " inputs if the build needs them:")
-        lines += env_lines(used, variables, secrets, "    ", comment=True)
+        variable_comment = (
+            "\n    # Variables/secrets of the ADO pipeline; add them to the golden path"
+            " inputs if the build needs them:\n"
+            + "\n".join(env_lines(used, variables, secrets, "    ", comment=True)))
+    environment_comment = ""
     if environment:
-        lines.append(f"    # The ADO pipeline had GitHub environment {json.dumps(environment)}.")
-    return "\n".join(lines) + "\n"
+        environment_comment = (
+            f"\n    # The ADO pipeline had GitHub environment {json.dumps(environment)}.")
+    return _render_yaml_template("golden_path.yml", {
+        "ARCHETYPE": archetype,
+        "PIPELINE_NAME": json.dumps(d["name"]),
+        "PROJECT": json.dumps(project),
+        "PIPELINE_ID": str(d["id"]),
+        "BRANCH": json.dumps(branch),
+        "USES": uses,
+        "PERMISSIONS": permissions,
+        "INPUTS": inputs,
+        "VARIABLES": variable_comment,
+        "ENVIRONMENT": environment_comment,
+    })
 
 
 def render_placeholder(project: str, d: dict, environment: str | None, used: dict[str, bool],
                        variables: set[str], secrets: set[str], reason: str) -> str:
-    lines = [
-        f"# Placeholder for Azure DevOps pipeline {json.dumps(d['name'])} "
-        f"(project {json.dumps(project)}, pipeline id {d['id']}).",
-        f"# No golden path: {reason}.",
-        "# Created by the migration tool - replace the steps with the converted "
-        "pipeline.",
-        f"name: {json.dumps(d['name'])}",
-        "",
-        "on:",
-        "  workflow_dispatch:",
-        "",
-        "jobs:",
-        "  placeholder:",
-        "    runs-on: ubuntu-latest",
-    ]
+    environment_line = ""
     if environment:
-        lines.append(f"    environment: {json.dumps(environment)}")
+        environment_line = f"\n    environment: {json.dumps(environment)}"
+    environment_variables = ""
     if used:
-        lines.append("    env:")
-        lines += env_lines(used, variables, secrets, "      ")
-    lines += ["    steps:",
-              '      - run: echo "Placeholder workflow - replace with the converted pipeline"']
-    return "\n".join(lines) + "\n"
+        environment_variables = "\n    env:\n" + "\n".join(
+            env_lines(used, variables, secrets, "      "))
+    return _render_yaml_template("placeholder.yml", {
+        "PIPELINE_NAME": json.dumps(d["name"]),
+        "PROJECT": json.dumps(project),
+        "PIPELINE_ID": str(d["id"]),
+        "REASON": reason,
+        "ENVIRONMENT": environment_line,
+        "VARIABLES": environment_variables,
+    })
 
 
 # --------------------------------------------------------------------------- GitHub writes

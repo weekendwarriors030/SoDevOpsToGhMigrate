@@ -26,6 +26,7 @@ from ..config import Config
 from ..http import ApiError
 from ..logging_config import log
 from ..migration_context import MigrationContext
+from . import work_item_gate
 
 
 MIGRATION_WORKERS = 10
@@ -139,5 +140,10 @@ def run(args, context: MigrationContext) -> int:
 
     failures = sum(row["status"] == "failed" for row in report)
     write_report(output.step_report(2), report, ["ado_project", "ado_repo", "gh_repo", "status", "detail"])
+    eligible = {row["gh_repo"].casefold() for row in report
+                if row["status"] in ("migrated", "dry-run")
+                or (row["status"] == "skipped" and row["detail"] == "GitHub repo already exists")}
+    gate_rows = [row for row in rows if row["gh_repo"].casefold() in eligible]
+    failures += work_item_gate.run(context, args.dry_run, gate_rows)
     log.info("Done: %d targets, %d failed%s", len(report), failures, " (dry run)" if args.dry_run else "")
     return 1 if failures else 0

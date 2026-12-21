@@ -1,0 +1,13 @@
+# Placeholder for Azure DevOps pipeline {{PIPELINE_NAME}} (project {{PROJECT}}, pipeline id {{PIPELINE_ID}}).
+# No golden path: {{REASON}}.
+# Created by the migration tool - replace the steps with the converted pipeline.
+name: {{PIPELINE_NAME}}
+
+on:
+  workflow_dispatch:
+
+jobs:
+  placeholder:
+    runs-on: ubuntu-latest{{ENVIRONMENT}}{{VARIABLES}}
+    steps:
+      - run: echo "Placeholder workflow - replace with the converted pipeline"
