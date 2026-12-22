@@ -40,7 +40,7 @@ from ..secret_files import write_json_file
 
 PIPELINE_FIELDS = [
     "ado_project", "pipeline_id", "pipeline_name", "folder", "repo_type", "ado_repo",
-    "yaml_file", "variables", "variable_groups", "disabled", "latest_run_status",
+    "yaml_file", "variables", "variable_groups", "disabled",
     "latest_run_result", "last_completed_result", "latest_run_finished_at",
     "failed_build_url", "last_succeeded_at",
 ]
@@ -165,7 +165,7 @@ def inventory_pipelines(ado: AdoClient, project: str) -> tuple[list[dict], list[
             "variables": len(definition.get("variables") or {}),
             "variable_groups": len(definition.get("variableGroups") or []),
             "disabled": definition.get("queueStatus") == "disabled",
-            "latest_run_status": status, "latest_run_result": result,
+            "latest_run_result": result,
             "last_completed_result": last_result,
             "latest_run_finished_at": latest.get("finishTime", "") if finished else "",
             "failed_build_url": "",
