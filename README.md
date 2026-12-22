@@ -2,111 +2,152 @@
 
 A toolchain that migrates repos, variables and secrets from Azure DevOps to GitHub, then creates Azure Pipelines backed by the migrated GitHub repos.
 
-Seven separate runners manage the migration, **wave by wave**. Steps 1-6 read Azure DevOps and prepare GitHub; step 7 creates missing Azure Pipelines in each repo's source project. Steps 2, 4, 5 and 7 have `--dry-run`, every step except 1 and 3 writes a `stepN_report.csv`, and step 7 skips pipelines already connected to the GitHub repo.
+`run_migration.py` is the entry point for every migration step. Use `--steps` to run part of the migration and `--wave`, `--repo`, or `--all` to select repositories.
 
-| Step | Runner | What it does |
-|---|---|---|
-| 1 | `step1_inventory.py` | Lists every ADO repo and pipeline into **`repos.csv`** (the migration plan) and `pipelines.csv` |
-| 2 | `step2_migrate_repos.py` | Migrates the git repos with **GEI** (`gh ado2gh migrate-repo`) |
-| 3 | `step3_generate_secrets.py` | Exports all variable groups and pipeline variables, with their values, into **`secrets.json`**; secrets get a placeholder |
-| 4 | `step4_migrate_variables.py` | Creates the GitHub variables, secrets and environments |
-| 5 | `step5_placeholder_workflows.py` | Creates an empty placeholder workflow per ADO pipeline (same name, using its variables and secrets) |
-| 6 | `step6_validate.py` | Checks repos, branches/commits, variables, secrets and workflows |
-| 7 | `step7_create_ado_pipelines.py` | Finds or creates an Azure Pipeline for each migrated GitHub repo |
+Application code lives under `app/`. Azure DevOps and GitHub clients, configuration, repository helpers, and migration steps are in separate modules.
 
-## Quick start: one runner
+| Step | What it does |
+|---|---|
+| 1 | Runs `gh ado2gh inventory-report` and writes `output/ado/repos.csv`, `output/ado/pipelines.csv`, `output/ado/failed_pipelines_report.json`, and the GitHub team inventory (`output/ado/team_repos.csv`). |
+| 2 | Migrates Git repos with `gh ado2gh migrate-repo`. |
+| 3 | Exports variable groups and pipeline variables to `output/ado/secrets.json`, with placeholders for secrets. |
+| 4 | Creates GitHub variables, secrets, and environments. |
+| 5 | Creates GitHub Actions workflows for ADO pipelines. |
+| 6 | Rewires, clones, or creates Azure Pipelines for the migrated GitHub repos. |
+| 7 | Grants existing GitHub teams repo access with `gh ado2gh add-team-to-repo`. |
+| 8 | Validates repos, branches, commits, variables, secrets, and workflows. |
+
+## Quick start
 
 ```powershell
-python run_migration.py --wave 1               # all steps (1-7) for wave 1
+python run_migration.py --wave 1               # all steps (1-8) for wave 1
 python run_migration.py --wave 1 --steps 3-5   # only steps 3, 4 and 5
 python run_migration.py --wave 1 --steps 2,4,7 # selected steps
-python run_migration.py --wave 1 --dry-run     # change nothing
+python run_migration.py --wave 1 --dry-run     # preview remote changes
 ```
 
 `run_migration.py` runs the selected steps in order and **pauses** when it needs you:
-- **Always before step 4**, including dry runs, it stops so you can fill in `secrets.json`.
+- **Before step 4**, including dry runs, it stops so you can fill in `output/ado/secrets.json`. Pass `--allow-missing-secrets` to bypass the pause and skip unfilled secrets.
   - It lists the placeholders that this run needs, and the other placeholders in the file.
   - Edit and save the file, then type `continue`. The runner reads the file again and checks that it's valid JSON and that this run's secrets have a value. If not, it asks again.
   - `skip` migrates without the missing secrets; `abort` stops.
   - Placeholders are **never** pushed to GitHub: step 4 skips any secret that still has the placeholder value.
-- Set `SKIP_SECRETS_PROMPT=true` in `.env` to bypass this pause. Step 4 proceeds without unfilled secrets; populated values in `secrets.json` are still used.
-- **After step 1**, if your `--wave` or `--repo` selection matches no repos, it asks you to fill in the `wave` column in `repos.csv`.
+- **After step 1**, if your `--wave` or `--repo` selection matches no repos, it asks you to fill in the `wave` column in `output/ado/repos.csv`.
 
 If a step fails, the runner stops and tells you which `--steps` to resume with. Other options:
 - `--repo NAME` or `--all` instead of `--wave`
 - `--no-trigger`: don't run the placeholder workflows once
 
-The individual step runners below still work on their own.
+Run `python run_migration.py --help` for all options, including workflow settings, and Azure Pipelines overrides.
 
 ## Setup
 
 ```powershell
 python -m venv .venv; .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-winget install GitHub.cli                 # needed for step 2
+winget install GitHub.cli
 gh extension install github/gh-ado2gh
 # fill in .env (template: .env.example)
 copy mapping.example.json mapping.json    # optional, see "Variable routing"
 ```
 
-For step 7, set `ADO_GITHUB_SERVICE_CONNECTION_ID` in `.env`. Pipelines are always created in
-each repo's source ADO project. The branch defaults to `master`; the YAML path defaults to
-`azure-pipelines.yml` at the repo root. Set `ADO_PIPELINE_BRANCH` or `ADO_PIPELINE_YAML_PATH`
-if your repos use different values. The ADO PAT needs permission to create pipelines and use
-the shared GitHub service connection.
+For step 6, set `ADO_GITHUB_SERVICE_CONNECTION_ID` in `.env`. The ADO PAT needs permission
+to create and edit pipelines in the source project, use the shared GitHub service connection,
+and grant clones access to the source pipeline's variable groups and environments.
+Fresh YAML pipelines use `az pipelines create`, which requires the Azure CLI and its
+`azure-devops` extension. Rewiring uses the GitHub CLI's `ado2gh` extension.
+
+Configure [team access](#step-7-team-access) in `output/ado/repos.csv` before running step 7. The GitHub token needs to see the teams and administer the target repositories.
 
 ## Running a wave
 
 ```powershell
-python step1_inventory.py                       # then fill in the 'wave' column in repos.csv
+python run_migration.py --steps 1
+# Fill in the wave and gh_teams columns in output/ado/repos.csv.
 
-python step2_migrate_repos.py --wave 1 --dry-run
-python step2_migrate_repos.py --wave 1
-
-python step3_generate_secrets.py --wave 1
-
-# MANUAL STEP: open secrets.json and replace every "<SECRET - enter value manually>"
-#              with the real value (step 3 lists them). Step 4 refuses to run until you do.
-
-python step4_migrate_variables.py --wave 1 --dry-run
-python step4_migrate_variables.py --wave 1
-
-python step5_placeholder_workflows.py --wave 1 --dry-run   # previews in logs/
-python step5_placeholder_workflows.py --wave 1 --trigger  # --trigger: run once so it shows in the Actions tab
-
-python step6_validate.py --wave 1               # exit code 1 if anything fails
-
-python step7_create_ado_pipelines.py --wave 1 --dry-run
-python step7_create_ado_pipelines.py --wave 1
+python run_migration.py --wave 1 --steps 2 --dry-run
+python run_migration.py --wave 1 --steps 2-6
+python run_migration.py --wave 1 --steps 7 --dry-run
+# Review output/progress/step7_report.csv before applying.
+python run_migration.py --wave 1 --steps 7-8
 ```
 
 Instead of `--wave N` you can select repos with `--repo name` or `--repo project/name` (both repeatable), or `--all`.
 
-## repos.csv (the migration plan)
+## Local outputs
 
-Step 1 creates it and you edit it. Re-running step 1 keeps your edits and adds new repos.
+| Directory | Files |
+|---|---|
+| `output/ado/` | Editable repository plan, pipeline and team inventories, failed pipeline details, and the secrets export and its backups |
+| `output/ado/inventory/` | Raw CSVs and the completion marker for each inventory export |
+| `output/gh/repos/{org-slug}/` | Repository count snapshots and cached responses in `pages/` |
+| `output/gh/workflows/` | YAML previews from step 5 dry runs |
+| `output/progress/` | Per-step CSV reports |
+| `output/logs/` | CLI logs, grouped by run for inventory exports |
+
+When upgrading another checkout, move its edited `repos.csv` and `secrets.json` into `output/ado/` before resuming a wave.
+
+## Migration plan
+
+Step 1 creates `output/ado/repos.csv` for you to edit. Re-running step 1 keeps your edits and adds new repos.
+Step 1 reuses a successful `gh ado2gh inventory-report` for two hours after it finishes.
+Organization-wide reports and each `--project` have separate entries under `output/ado/inventory/inventory-*`.
+Step 1 refreshes ADO pipeline statuses and repository data for the scanned projects. It checks
+GitHub target names for those projects and checks for duplicate targets across the full plan.
+`output/ado/pipelines.csv` includes a `yaml_file` column with the configured YAML path, or `classic` for
+designer pipelines. Step 6 writes the resulting or intended path to `output/progress/step6_report.csv` as well.
+
+For each pipeline, `latest_run_status` shows its latest run across all branches. Once that run
+completes, `latest_run_result` and `latest_run_finished_at` show its outcome and finish time.
+`last_completed_result` stays visible while a new run is queued or running.
+
+If the latest run failed, `failed_build_url` opens that build in Azure DevOps. Inventory looks up
+the most recent successful finish time for those pipelines in batches of up to 100 per project.
+`last_succeeded_at` is blank if Azure DevOps has no retained success for a failed pipeline.
+It is also populated directly when the latest completed build succeeded.
+`output/ado/failed_pipelines_report.json` contains the inventory row, full definition (including its build
+details and YAML path), and last successful build for each failure in the scanned projects.
 
 | Column | Meaning |
 |---|---|
 | `wave` | Wave number or name you assign; empty means not planned yet |
-| `gh_repo` | GitHub repo name. Defaults to the ADO repo name, made GitHub-safe; you can rename it |
+| `ado_repo` | Original Azure Repos name used for repo selection and source pipeline lookup |
+| `gh_repo` | Base GitHub repo name. Defaults to the GitHub-safe ADO repo name and can be edited |
 | `gh_visibility` | `private` (default), `internal` or `public` |
+| `gh_teams` | GitHub team slugs to grant access to this repo, separated by semicolons. |
 | `notes` | `CHECK:` warnings, e.g. duplicate GitHub names, empty repos, or the repo already existing in GitHub |
 
 All steps use this file to map ADO repos and pipelines to GitHub repos.
 
+GitHub repository existence checks share `output/gh/repos/{org-slug}/{count}.csv`. Each step that
+needs the list requests the current count of organization-owned repositories visible to its token.
+A matching CSV supplies case-insensitive name lookups. If the count is new, GitHub returns
+pages of 100 repositories ordered by creation time, oldest first. Each page is cached for
+15 minutes. When a repository is created, full earlier pages can be reused while the growing tail is fetched.
+Step 2 verifies newly migrated repositories together against a fresh count.
+
+The CSV records the repository name, visibility, archive and fork flags, and creation time.
+Team memberships and Actions run results require separate lookups and are omitted. The snapshot
+is reused while the count matches, so renames and metadata changes can remain stale.
+
 ## Step details
 
-**Step 2 (GEI)** skips repos that already exist in GitHub, and empty ADO repos. Each repo's GEI log is saved in `logs/step2_<repo>.log`. Tokens are passed through the environment, never on the command line. You must be an org owner or have the migrator role.
+**Step 2 (GEI)** skips repos that already exist in GitHub, and empty ADO repos. Each repo's GEI log is saved in `output/logs/step2_<repo>.log`. Tokens are passed through the environment, never on the command line. You must be an org owner or have the migrator role.
 
-**Step 3 (`secrets.json`)** exports the pipelines of the selected repos and the variable groups of their projects. Each `Project/Group` and `Project/Pipeline` gets two blocks (see `secrets.example.json`):
+Step 2 runs up to 10 repository migrations concurrently. The first starts immediately, and
+subsequent launches are spaced at least one second apart. As each worker finishes, it takes
+the next repository in the queue. The step records each destination in `output/progress/step2_report.csv`.
+
+Set `GH_REPO_PROJECT_PREFIX=true` in `.env` to prefix every GitHub target with the GitHub-safe ADO project name. Use `--repo-suffix` to append a suffix to the GitHub target names for the run. For example, with the prefix enabled and `--repo-suffix=-test`, the `Billing Services` project's `api` target becomes `Billing-Services-api-test`. Use the same settings when resuming a run. Inventory checks the resolved targets and saves the editable base names in `output/ado/repos.csv`.
+
+**Step 3 (`output/ado/secrets.json`)** exports the pipelines of the selected repos and the variable groups of their projects. Each `Project/Group` and `Project/Pipeline` gets two blocks (see `secrets.example.json`):
 - `variables`: plain ADO variables with their real value.
 - `secrets`: ADO secrets with the value `<SECRET - enter value manually>`. The ADO API never returns secret values, and that includes Key Vault-linked groups.
 
 It also works like this:
 - Moving an entry between the two blocks changes whether it becomes a GitHub variable or a secret.
 - Values in the file override ADO values, and names that only exist in the file are added too.
-- Re-running keeps your edits, and waves accumulate in one file. Each run saves a backup as `secrets.json.<timestamp>.bak`.
+- Re-running keeps your edits, and waves accumulate in one file. Each run saves a backup as `output/ado/secrets.json.<timestamp>.bak`.
 - **Keep this file safe:** it's in `.gitignore`. Delete it when the migration is finished.
 
 **Step 4 (variables and secrets)** only writes to repos in the selected wave. It **stops without changing anything** while secrets for the selected repos still have the placeholder value; use `--allow-missing-secrets` to skip those secrets and continue anyway. Values go to repo **Settings → Secrets and variables → Actions**, or to **Settings → Environments** when a conflict needs an environment.
@@ -133,21 +174,53 @@ It also works like this:
 - uses the pipeline's GitHub environment if step 4 created one;
 - has an `env:` block referencing every variable and secret the pipeline uses (`vars.X` / `secrets.X`), based on what exists in GitHub.
 
-With `--trigger`, each placeholder runs once (it only echoes a message), so it shows up with a run in the **Actions** tab; this also works for placeholders that already exist. Replace the job steps with the real pipeline later. Pipelines that build repos outside Azure Repos (e.g. GitHub-hosted) aren't in `repos.csv` and are skipped.
+With `--trigger`, each placeholder runs once (it only echoes a message), so it shows up with a run in the **Actions** tab; this also works for placeholders that already exist. Replace the job steps with the real pipeline later. Pipelines that build repos outside Azure Repos (e.g. GitHub-hosted) aren't in `output/ado/repos.csv` and are skipped.
 
-**Step 6 (validation)** checks per repo:
+**Step 6 (Azure Pipelines)** lists build definitions once per selected ADO project.
+
+| Setting | Existing pipeline in the source project | Action |
+|---|---|---|
+| `OVERWRITE_PIPELINE=true` (default) | Azure Repos pipeline | Rewire each matching source definition by ID with `gh ado2gh rewire-pipeline`. |
+| `true` | Only pipelines already connected to the target GitHub repo | Rewire those definitions by ID using the configured service connection. |
+| `false` | Azure Repos pipeline | Create a new clone of each source definition on every invocation and copy its variable-group and environment grants. |
+| Either | No pipeline eligible for the selected action | Create one fresh YAML pipeline for the GitHub repo. |
+
+Rewiring keeps the pipeline ID and existing YAML path. Clones use the source branch and YAML
+path unless you pass `--branch` or `--yaml-path`. Fresh pipelines use `ADO_PIPELINE_BRANCH`
+(default `master`) and `ADO_PIPELINE_YAML_PATH` (default `azure-pipelines.yml`), with the same
+CLI overrides. Fresh creation can queue a first build. Step 6 writes definition IDs and YAML
+paths to `output/progress/step6_report.csv`.
+
+To preview one repo directly, supply its source name and its final GitHub target name.
+Use `--overwrite` to test rewiring or `--no-overwrite` to test cloning. Omit `--ado-repo`
+and the overwrite flag to call the fresh creation function directly.
+
+```sh
+python test_create_pipeline.py --project Software --ado-repo billing --gh-repo software-billing --no-overwrite --dry-run
+python test_create_pipeline.py --project Software --gh-repo software-billing --dry-run
+```
+
+Remove `--dry-run` to apply the operation. The standalone script prints its result as JSON.
+
+**Step 8 (validation)** checks per repo:
 - the GitHub repo exists;
 - every ADO branch is in GitHub at the same commit (GitHub may be ahead, e.g. because of the step 5 commit);
 - every variable step 4 plans exists with the same value, and every secret exists (secret values can't be read back);
 - every pipeline has a workflow.
 
-**Step 7 (Azure Pipelines)** gets the existing build definitions once per ADO project and
-indexes GitHub-backed pipelines by repository. It skips a repo if its source project already
-has a pipeline connected to it; otherwise it runs `az pipelines create` with the configured
-service connection, branch, and YAML path. Azure Pipelines usually uses `azure-pipelines.yml`
-at the repo root. Set `ADO_PIPELINE_YAML_PATH` when the YAML lives elsewhere. The first
-pipeline creation can queue a run, so make sure its referenced variable groups and other
-protected resources are present and authorized.
+### Step 7 team access
+
+After your separate script creates the GitHub teams, run inventory.
+
+```powershell
+python run_migration.py --steps 1
+```
+
+This runs step 1 and refreshes `output/ado/team_repos.csv` with one row per GitHub team and its role.
+
+In `output/ado/repos.csv`, enter the team slugs for each repo in `gh_teams`. For example, `payments; platform-star` grants two teams access to that repo. Team names containing `STAR` (case-insensitive) get `admin`. Other teams get `push` for read and write access. Step 7 uses the current GitHub team names to assign roles and applies grants to the selected repos. Blank cells add no grants. Inventory preserves edits to `gh_teams` when rerun.
+
+GitHub grants access directly to each team on each repo. The same team can appear on repo rows from different ADO projects. Manage any revocations separately in GitHub.
 
 ## Not migrated
 Cutover (disabling pipelines, locking source repos) is deliberately left out.

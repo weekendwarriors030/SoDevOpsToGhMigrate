@@ -1,0 +1,10 @@
+[project]
+name = "ado2gh"
+version = "0.1.0"
+requires-python = ">=3.14"
+dependencies = [
+    "pynacl>=1.6.2",
+    "python-dotenv>=1.2.4",
+    "requests>=2.34.2",
+    "azure-devops>=7.1.0b4",
+]

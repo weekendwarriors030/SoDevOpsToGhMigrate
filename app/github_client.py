@@ -1,0 +1,196 @@
+"""GitHub REST API client."""
+
+from __future__ import annotations
+
+import base64
+import os
+import time
+from urllib.parse import quote
+
+import requests
+from nacl import encoding, public
+
+from .github_repos import OrganizationRepos
+from .http import _check, _request
+from .naming import slugify
+
+
+class GhClient:
+    def __init__(self, api_url: str, org: str, token: str, dry_run: bool = False):
+        self.api = api_url.rstrip("/")
+        self.org = org
+        self.dry_run = dry_run
+        self.s = requests.Session()
+        self.s.headers.update({
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        })
+        self._repos: dict[str, dict | None] = {}
+        self._repo_names: set[str] | None = None
+        self._keys: dict[str, tuple[str, str]] = {}
+        self._envs: set[tuple[str, str]] = set()
+        self._workflows: dict[str, list[dict]] = {}
+
+    def _call(self, method: str, path: str, **kwargs) -> requests.Response:
+        return _request(self.s, method, f"{self.api}{path}", **kwargs)
+
+    def _repo_path(self, repo: str) -> str:
+        return f"/repos/{self.org}/{quote(repo)}"
+
+    def repo_names(self, *, refresh: bool = False) -> set[str]:
+        if self._repo_names is None or refresh:
+            self._repo_names = OrganizationRepos(self.api, self.org, self.s).load_names()
+        return self._repo_names
+
+    def repo_exists(self, repo: str) -> bool:
+        return repo.casefold() in self.repo_names()
+
+    def repo(self, repo: str, refresh: bool = False) -> dict | None:
+        """Fetch full metadata for a repository present in the organization list."""
+        if repo.casefold() not in self.repo_names(refresh=refresh):
+            return None
+        if refresh or repo not in self._repos:
+            resp = self._call("GET", self._repo_path(repo))
+            self._repos[repo] = None if resp.status_code == 404 else _check(resp).json()
+        return self._repos[repo]
+
+    def repo_id(self, repo: str) -> int | None:
+        info = self.repo(repo)
+        return info["id"] if info else None
+
+    def teams(self) -> list[dict]:
+        teams, page = [], 1
+        while True:
+            resp = _check(self._call("GET", f"/orgs/{self.org}/teams",
+                                     params={"per_page": 100, "page": page}))
+            teams.extend(resp.json())
+            if "next" not in resp.links:
+                return teams
+            page += 1
+
+    def branch_heads(self, repo: str) -> dict[str, str]:
+        heads, page = {}, 1
+        while True:
+            resp = _check(self._call("GET", f"{self._repo_path(repo)}/branches",
+                                     params={"per_page": 100, "page": page}))
+            batch = resp.json()
+            heads.update({b["name"]: b["commit"]["sha"] for b in batch})
+            if len(batch) < 100:
+                return heads
+            page += 1
+
+    def compare(self, repo: str, base: str, head: str) -> str:
+        """'identical' / 'ahead' / 'behind' / 'diverged', or 'missing' if base isn't in GitHub."""
+        resp = self._call("GET", f"{self._repo_path(repo)}/compare/{base}...{head}")
+        return _check(resp).json()["status"] if resp.status_code != 404 else "missing"
+
+    def environments(self, repo: str) -> list[str]:
+        resp = self._call("GET", f"{self._repo_path(repo)}/environments", params={"per_page": 100})
+        return [e["name"] for e in resp.json().get("environments", [])] if resp.ok else []
+
+    def ensure_environment(self, repo: str, env: str) -> None:
+        if (repo, env) in self._envs or self.dry_run:
+            return
+        _check(self._call("PUT", f"{self._repo_path(repo)}/environments/{quote(env, safe='')}",
+                          json={}))
+        self._envs.add((repo, env))
+
+    def scope_path(self, kind: str, repo: str = "", environment: str = "") -> str:
+        if kind == "org":
+            return f"/orgs/{self.org}/actions"
+        if kind == "repo":
+            return f"{self._repo_path(repo)}/actions"
+        return f"{self._repo_path(repo)}/environments/{quote(environment, safe='')}"
+
+    def list_names(self, scope_path: str, what: str) -> dict[str, str | None]:
+        """{NAME: value} for variables, {NAME: None} for secrets, in a scope."""
+        out, page = {}, 1
+        while True:
+            resp = self._call("GET", f"{scope_path}/{what}", params={"per_page": 30, "page": page})
+            if not resp.ok:
+                return out
+            batch = resp.json().get(what, [])
+            out.update({i["name"]: i.get("value") for i in batch})
+            if len(batch) < 30:
+                return out
+            page += 1
+
+    def repo_visible_names(self, repo: str, environment: str | None = None) -> tuple[set, set]:
+        """(variable names, secret names) a job in this repo/environment can use."""
+        variables, secrets = set(), set()
+        scopes = [self.scope_path("repo", repo)]
+        if environment:
+            scopes.append(self.scope_path("environment", repo, environment))
+        for s in scopes:
+            variables |= set(self.list_names(s, "variables"))
+            secrets |= set(self.list_names(s, "secrets"))
+        variables |= set(self.list_names(f"{self._repo_path(repo)}/actions/organization-variables",
+                                         "variables"))
+        secrets |= set(self.list_names(f"{self._repo_path(repo)}/actions/organization-secrets",
+                                       "secrets"))
+        return variables, secrets
+
+    def visibility_fields(self, kind: str, visibility: str, repos: tuple[str, ...]) -> dict:
+        if kind != "org":
+            return {}
+        body = {"visibility": visibility}
+        if visibility == "selected":
+            body["selected_repository_ids"] = [i for i in (self.repo_id(r) for r in repos) if i]
+        return body
+
+    def set_variable(self, scope: str, name: str, value: str, extra: dict) -> str:
+        body = {"name": name, "value": value, **extra}
+        resp = self._call("PATCH", f"{scope}/variables/{name}", json=body)
+        if resp.status_code == 404:
+            _check(self._call("POST", f"{scope}/variables", json=body))
+            return "created"
+        _check(resp)
+        return "updated"
+
+    def set_secret(self, scope: str, name: str, value: str, extra: dict) -> str:
+        if scope not in self._keys:
+            data = _check(self._call("GET", f"{scope}/secrets/public-key")).json()
+            self._keys[scope] = (data["key_id"], data["key"])
+        key_id, key = self._keys[scope]
+        box = public.SealedBox(public.PublicKey(key.encode(), encoding.Base64Encoder()))
+        encrypted = base64.b64encode(box.encrypt(value.encode())).decode()
+        resp = _check(self._call("PUT", f"{scope}/secrets/{name}",
+                                 json={"encrypted_value": encrypted, "key_id": key_id, **extra}))
+        return "created" if resp.status_code == 201 else "updated"
+
+    def workflows(self, repo: str, refresh: bool = False) -> list[dict]:
+        if refresh or repo not in self._workflows:
+            resp = self._call("GET", f"{self._repo_path(repo)}/actions/workflows",
+                              params={"per_page": 100})
+            self._workflows[repo] = resp.json().get("workflows", []) if resp.ok else []
+        return self._workflows[repo]
+
+    def has_workflow(self, repo: str, pipeline: str, refresh: bool = False) -> bool:
+        """True if the repo has a workflow named like the pipeline (workflow name or file name)."""
+        slug = slugify(pipeline)
+        return any(w.get("name", "").lower() == pipeline.lower()
+                   or os.path.splitext(os.path.basename(w.get("path", "")))[0] == slug
+                   for w in self.workflows(repo, refresh))
+
+    def dispatch_workflow(self, repo: str, path: str) -> None:
+        """Start a workflow_dispatch run on the default branch (retries while GitHub indexes it)."""
+        branch = self.repo(repo)["default_branch"]
+        workflow = path.split("/")[-1]
+        for _ in range(10):
+            resp = self._call("POST", f"{self._repo_path(repo)}/actions/workflows/{workflow}/dispatches",
+                              json={"ref": branch})
+            if resp.status_code == 204:
+                return
+            time.sleep(3)
+        _check(resp)
+
+    def create_file(self, repo: str, path: str, content: str, message: str) -> str:
+        body = {"message": message, "content": base64.b64encode(content.encode()).decode()}
+        resp = self._call("PUT", f"{self._repo_path(repo)}/contents/{quote(path)}", json=body)
+        if resp.status_code == 422 and "sha" in resp.text:
+            return "exists"
+        _check(resp)
+        return "created"
+
+

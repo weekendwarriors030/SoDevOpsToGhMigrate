@@ -6,9 +6,11 @@ secrets.json
 mapping.json
 repos.csv
 pipelines.csv
+/*-gh-repos/
 *.bak
 
 # Run output
+/output/
 step*_report.csv
 logs/
 *.octoshift*.log

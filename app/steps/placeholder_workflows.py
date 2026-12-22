@@ -1,4 +1,4 @@
-"""Step 5 - Create a GitHub Actions workflow for every ADO pipeline of the selected repos.
+"""Create a GitHub Actions workflow for every ADO pipeline of the selected repos.
 
 Per repo, the type of application is detected from the files in the migrated GitHub repo:
   nuget       .NET library (.csproj without Web SDK)
@@ -24,16 +24,16 @@ step 6 after the pull request is merged.
 Run it after step 4. Pipelines that already have a workflow with the same name are skipped.
 Before starting, the golden paths are checked in GOLDEN_PATH_REPO; a missing one is treated as
 "no golden path" instead of creating workflows that would fail.
-Dry runs write previews to logs/step5_<repo>_<file>.yml.
+Dry runs write previews to output/gh/workflows/step5_<repo>_<file>.yml.
 
 .env settings (all optional):
     GOLDEN_PATH_REPO=pipeline-templates    repo with the reusable workflows (same org)
     GOLDEN_PATH_REF=main                   branch or tag of that repo
 
 Usage:
-    python step5_placeholder_workflows.py --wave 1 --dry-run
-    python step5_placeholder_workflows.py --wave 1
-    python step5_placeholder_workflows.py --wave 1 --direct     # no pull request
+    python run_migration.py --steps 5 --wave 1 --dry-run
+    python run_migration.py --steps 5 --wave 1
+    python run_migration.py --steps 5 --wave 1 --direct     # no pull request
 """
 
 from __future__ import annotations
@@ -42,12 +42,18 @@ import base64
 import json
 import os
 import re
-import sys
 from urllib.parse import quote
 
-from common import (AdoClient, ApiError, GhClient, RepoIndex, _check, base_parser, gh_name,
-                    is_split_entry, load_config, load_repos, log, select_repos, setup_logging,
-                    slugify, write_report)
+from .. import output
+from ..ado_client import AdoClient
+from ..cli_helpers import write_report
+from ..github_client import GhClient
+from ..http import ApiError, _check
+from ..logging_config import log
+from ..migration_context import MigrationContext
+from ..naming import gh_name, slugify
+from ..repo_index import RepoIndex
+from ..secret_files import is_split_entry, read_json_file
 
 # archetype -> file in GOLDEN_PATH_REPO/.github/workflows/
 GOLDEN_PATHS = {"nuget": "nuget.yml", "dotnet-ci": "dotnet-ci.yml", "container": "container.yml"}
@@ -62,14 +68,6 @@ PR_BRANCH = "migratie/golden-path"
 
 
 # --------------------------------------------------------------------------- variables
-
-def load_secrets_file() -> dict:
-    path = os.getenv("SECRETS_FILE") or "secrets.json"
-    if not os.path.exists(path) or os.path.getsize(path) == 0:
-        return {}
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
-
 
 def used_variables(project: str, d: dict, groups: dict[int, dict],
                    authorized: dict[int, set[int]], secrets_file: dict) -> dict[str, bool]:
@@ -113,7 +111,7 @@ def env_lines(used: dict[str, bool], variables: set[str], secrets: set[str],
         elif in_vars:
             lines.append(f"{prefix}{name}: ${{{{ vars.{name} }}}}")
         else:
-            lines.append(f"{indent}# {name}: not found in GitHub - run step 4 / check secrets.json")
+            lines.append(f"{indent}# {name}: not found in GitHub - run step 4 / check {output.SECRETS.as_posix()}")
     return lines
 
 
@@ -171,7 +169,7 @@ def render_golden(project: str, d: dict, archetype: str, params: dict, uses: str
     lines = [
         f"# Golden path '{archetype}' for Azure DevOps pipeline {json.dumps(d['name'])} "
         f"(project {json.dumps(project)}, pipeline id {d['id']}).",
-        "# Created by step5_placeholder_workflows.py. The build logic lives in the golden path.",
+        "# Created by the migration tool. The build logic lives in the golden path.",
         f"name: {json.dumps(d['name'])}",
         "",
         "on:",
@@ -207,7 +205,7 @@ def render_placeholder(project: str, d: dict, environment: str | None, used: dic
         f"# Placeholder for Azure DevOps pipeline {json.dumps(d['name'])} "
         f"(project {json.dumps(project)}, pipeline id {d['id']}).",
         f"# No golden path: {reason}.",
-        "# Created by step5_placeholder_workflows.py - replace the steps with the converted "
+        "# Created by the migration tool - replace the steps with the converted "
         "pipeline.",
         f"name: {json.dumps(d['name'])}",
         "",
@@ -294,23 +292,11 @@ def ensure_pull_request(gh: GhClient, repo: str, base: str, body: str) -> str:
 
 # --------------------------------------------------------------------------- main
 
-def main() -> int:
-    parser = base_parser(__doc__)
-    parser.add_argument("--report", default="step5_report.csv")
-    parser.add_argument("--trigger", action="store_true",
-                        help="start each workflow on the default branch once so it shows up in "
-                             "the Actions tab (pull-request workflows run on the PR instead)")
-    parser.add_argument("--direct", action="store_true",
-                        help="commit golden-path workflows to the default branch, no pull request")
-    args = parser.parse_args()
-    setup_logging()
-    cfg = load_config(args.env_file)
-    ado = AdoClient(cfg.ado_org_url, cfg.ado_pat)
-    gh = GhClient(cfg.gh_api_url, cfg.gh_org, cfg.gh_token, args.dry_run)
-    selected = select_repos(load_repos(cfg.repos_csv), args)
+def run(args, context: MigrationContext) -> int:
+    cfg, ado, gh = context.cfg, context.ado, context.gh
+    selected = context.selected
     index = RepoIndex(selected)
-    secrets_file = load_secrets_file()
-    os.makedirs("logs", exist_ok=True)
+    secrets_file = read_json_file(output.SECRETS)
 
     templates_repo = os.getenv("GOLDEN_PATH_REPO") or "pipeline-templates"
     templates_ref = os.getenv("GOLDEN_PATH_REF") or "main"
@@ -399,9 +385,9 @@ def main() -> int:
             entry["type"] = kind
 
             if args.dry_run:
-                preview = os.path.join("logs", f"step5_{repo}_{os.path.basename(path)}")
-                with open(preview, "w", encoding="utf-8", newline="\n") as f:
-                    f.write(content)
+                output.WORKFLOW_PREVIEWS.mkdir(parents=True, exist_ok=True)
+                preview = output.WORKFLOW_PREVIEWS / f"step5_{repo}_{os.path.basename(path)}"
+                preview.write_text(content, encoding="utf-8", newline="\n")
                 report.append({**entry, "status": "dry-run", "detail": detail})
                 log.info("[dry-run] %s -> %s/%s: %s (%s)", d["name"], repo, path, kind, detail)
                 continue
@@ -455,12 +441,8 @@ def main() -> int:
             for path, _, entry in files:
                 report.append({**entry, "status": "failed", "detail": str(e)[:300]})
 
-    write_report(args.report, report,
+    write_report(output.step_report(5), report,
                  ["ado_project", "pipeline", "gh_repo", "path", "type", "status", "detail"])
     log.info("Done: %d pipelines, %d failed%s", len(report), failures,
-             " (dry run, previews in logs/)" if args.dry_run else "")
+             f" (dry run, previews in {output.WORKFLOW_PREVIEWS})" if args.dry_run else "")
     return 1 if failures else 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
