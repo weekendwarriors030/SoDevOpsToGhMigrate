@@ -33,7 +33,8 @@ from ..config import Config
 from ..http import ApiError
 from ..logging_config import log
 from ..migration_context import MigrationContext
-from ..naming import github_repo_target, github_team_role, gh_repo_name
+from ..naming import (DUPLICATE_GH_REPO_NOTE, github_repo_target, github_team_role,
+                      gh_repo_name)
 from ..repositories import load_repos, save_repos
 from ..secret_files import write_json_file
 
@@ -253,24 +254,48 @@ def run(args, context: MigrationContext) -> int:
                               or report_pipeline_count(report_row)),
                 "notes": old.get("notes", ""),
             })
+    scanned_rows = list(rows)
+    rows.extend(existing.values())
+
+    # Mark duplicate base names before resolving targets so the target helper can add the
+    # ADO project component. The separate "already exists" warning must not trigger it.
     for r in rows:
-        target = github_repo_target(r, cfg.gh_repo_project_prefix, args.repo_suffix)
+        flags = [f for f in r["notes"].split("; ")
+                 if f and f != DUPLICATE_GH_REPO_NOTE]
+        r["notes"] = "; ".join(flags)
+    base_counts = Counter(r["gh_repo"].casefold() for r in rows if r["gh_repo"])
+    for r in rows:
+        if r["gh_repo"] and base_counts[r["gh_repo"].casefold()] > 1:
+            flags = [f for f in r["notes"].split("; ") if f]
+            flags.append(DUPLICATE_GH_REPO_NOTE)
+            r["notes"] = "; ".join(flags)
+
+    # Project-prefixing resolves most collisions. Repeat after marking any remaining target
+    # collisions, including custom gh_repo values that collide with a generated target.
+    while True:
+        targets = [github_repo_target(r, cfg.ado_org, cfg.gh_repo_org_prefix,
+                                      args.repo_suffix).casefold() for r in rows]
+        counts = Counter(target for target in targets if target)
+        colliding = [r for r, target in zip(rows, targets) if target and counts[target] > 1]
+        changed = False
+        for r in colliding:
+            if DUPLICATE_GH_REPO_NOTE not in r["notes"]:
+                flags = [f for f in r["notes"].split("; ") if f]
+                flags.append(DUPLICATE_GH_REPO_NOTE)
+                r["notes"] = "; ".join(flags)
+                changed = True
+        if not changed:
+            break
+
+    for r in scanned_rows:
+        target = github_repo_target(r, cfg.ado_org, cfg.gh_repo_org_prefix, args.repo_suffix)
         flags = [f for f in r["notes"].split("; ") if f and not f.startswith("CHECK:")]
+        if DUPLICATE_GH_REPO_NOTE in r["notes"]:
+            flags.append(DUPLICATE_GH_REPO_NOTE)
         if str(r["size_bytes"]) == "0" and not r["ado_default_branch"]:
             flags.append("CHECK: empty repo, GEI can't migrate it")
         if target and gh.repo_exists(target):
             flags.append("CHECK: GitHub repo already exists")
-        r["notes"] = "; ".join(flags)
-
-    # Target name collisions are global, including projects outside this scan.
-    rows.extend(existing.values())
-    targets = [github_repo_target(r, cfg.gh_repo_project_prefix, args.repo_suffix).casefold() for r in rows]
-    counts = Counter(targets)
-    duplicate_note = "CHECK: duplicate gh_repo name, rename one"
-    for r, target in zip(rows, targets):
-        flags = [f for f in r["notes"].split("; ") if f and f != duplicate_note]
-        if counts[target] > 1:
-            flags.append(duplicate_note)
         r["notes"] = "; ".join(flags)
 
     rows.sort(key=lambda r: (r["ado_project"].lower(), r["ado_repo"].lower()))

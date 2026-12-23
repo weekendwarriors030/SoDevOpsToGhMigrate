@@ -138,7 +138,7 @@ Step 2 runs up to 10 repository migrations concurrently. The first starts immedi
 subsequent launches are spaced at least one second apart. As each worker finishes, it takes
 the next repository in the queue. The step records each destination in `output/progress/step2_report.csv`.
 
-Set `GH_REPO_PROJECT_PREFIX=true` in `.env` to prefix every GitHub target with the GitHub-safe ADO project name. Use `--repo-suffix` to append a suffix to the GitHub target names for the run. For example, with the prefix enabled and `--repo-suffix=-test`, the `Billing Services` project's `api` target becomes `Billing-Services-api-test`. Use the same settings when resuming a run. Inventory checks the resolved targets and saves the editable base names in `output/ado/repos.csv`.
+Set `GH_REPO_ORG_PREFIX=true` in `.env` to prefix every GitHub target with the GitHub-safe ADO organization name. Duplicate `gh_repo` names also get their ADO project as a prefix, so the longest target is `ado_org.ado_project.ado_repo.suffix`. Components are joined with dots. Use `--repo-suffix=test` to add a suffix for the run; for example, `ado_org.api.test`, or `ado_org.Billing-Services.api.test` when the repo name is duplicated. Use the same settings when resuming a run. Inventory checks the resolved targets and saves the editable base names in `output/ado/repos.csv`.
 
 **Step 3 (`output/ado/secrets.json`)** exports the pipelines of the selected repos and the variable groups of their projects. Each `Project/Group` and `Project/Pipeline` gets two blocks (see `secrets.example.json`):
 - `variables`: plain ADO variables with their real value.

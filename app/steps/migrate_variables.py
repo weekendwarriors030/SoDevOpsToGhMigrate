@@ -288,7 +288,9 @@ def plan_config(context: MigrationContext, args) -> dict:
     if org_visibility not in ("all", "private", "selected"):
         raise SystemExit("GH_ORG_VARIABLE_VISIBILITY must be all, private or selected")
     mapping = read_json_file(cfg.setting("MAPPING_FILE", "mapping.json"), "mapping file")
-    if cfg.gh_repo_project_prefix or args.repo_suffix:
+    if (cfg.gh_repo_org_prefix or args.repo_suffix
+            or any(row.get("gh_repo_base", row["gh_repo"]) != row["gh_repo"]
+                   for row in context.all_rows)):
         targets_by_base = defaultdict(set)
         for row in context.all_rows:
             if row["gh_repo"]:

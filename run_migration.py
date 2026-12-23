@@ -84,7 +84,8 @@ def main() -> int:
                 all_rows = load_repos(REPOS)
                 for row in all_rows:
                     row["gh_repo_base"] = row["gh_repo"]
-                    row["gh_repo"] = github_repo_target(row, cfg.gh_repo_project_prefix, args.repo_suffix)
+                    row["gh_repo"] = github_repo_target(row, cfg.ado_org,
+                                                        cfg.gh_repo_org_prefix, args.repo_suffix)
                 selected = select_repos(all_rows, args)
                 if selected:
                     break

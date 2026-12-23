@@ -25,7 +25,7 @@ class Config:
     gh_token: str
     gh_api_url: str
     ado_github_service_connection_id: str
-    gh_repo_project_prefix: bool = False
+    gh_repo_org_prefix: bool = False
 
     @staticmethod
     def setting(name: str, default: str = "") -> str:
@@ -47,7 +47,7 @@ def load_config(env_file: str = ".env") -> Config:
         gh_token=require_env("GH_TOKEN"),
         gh_api_url=os.getenv("GH_API_URL") or "https://api.github.com",
         ado_github_service_connection_id=os.getenv("ADO_GITHUB_SERVICE_CONNECTION_ID", "").strip(),
-        gh_repo_project_prefix=Config.flag("GH_REPO_PROJECT_PREFIX", False),
+        gh_repo_org_prefix=Config.flag("GH_REPO_ORG_PREFIX", False),
     )
 
 

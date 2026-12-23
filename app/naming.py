@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from urllib.parse import urlparse
 
+DUPLICATE_GH_REPO_NOTE = "CHECK: duplicate gh_repo name, rename one"
+
 
 def gh_name(ado_name: str) -> str:
     """GitHub variable/secret names allow only [A-Z0-9_] and can't start with a digit."""
@@ -17,15 +19,31 @@ def gh_repo_name(ado_repo: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", ado_repo).strip("-") or "repo"
 
 
-def github_repo_target(row: dict, project_prefix: bool, suffix: str) -> str:
+def github_repo_target(row: dict, ado_org: str, org_prefix: bool, suffix: str) -> str:
+    """Resolve a GitHub repo name, adding ADO org/project components when needed."""
     name = row["gh_repo"]
     if not name:
         return name
-    if project_prefix:
-        prefix = f"{gh_repo_name(row['ado_project'])}-"
-        if not name.casefold().startswith(prefix.casefold()):
-            name = prefix + name
-    return name + suffix
+
+    parts = []
+    base = name
+    org = gh_repo_name(ado_org) if ado_org else ""
+    if org_prefix and org:
+        parts.append(org)
+        if base.casefold().startswith(f"{org}.".casefold()):
+            base = base[len(org) + 1:]
+
+    if DUPLICATE_GH_REPO_NOTE in row.get("notes", "").split("; "):
+        project = gh_repo_name(row["ado_project"])
+        parts.append(project)
+        if base.casefold().startswith(f"{project}.".casefold()):
+            base = base[len(project) + 1:]
+
+    parts.append(base)
+    suffix_part = suffix.lstrip(".-_")
+    if suffix_part:
+        parts.append(suffix_part)
+    return ".".join(parts)
 
 
 def github_team_role(team_name: str) -> str:

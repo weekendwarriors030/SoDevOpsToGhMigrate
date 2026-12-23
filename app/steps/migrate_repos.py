@@ -6,7 +6,7 @@ Each migration's log is saved in output/logs/step2_<repo>.log.
 Usage:
     python run_migration.py --steps 2 --wave 1 --dry-run
     python run_migration.py --steps 2 --wave 1
-    python run_migration.py --steps 2 --wave 1 --repo-suffix=-test
+    python run_migration.py --steps 2 --wave 1 --repo-suffix=test
     python run_migration.py --steps 2 --repo my-repo
 """
 
