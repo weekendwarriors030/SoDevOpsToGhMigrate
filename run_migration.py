@@ -32,6 +32,7 @@ from app.steps import DEFAULT_STEPS, parse_steps, steps
 def selection_args(args) -> list[str]:
     out = [x for w in args.wave for x in ("--wave", w)]
     out += [x for r in args.repo for x in ("--repo", r)]
+    out += [x for p in args.project for x in ("--project", p)]
     return out + (["--all"] if args.all else [])
 
 
@@ -52,7 +53,7 @@ def parse_args() -> tuple[Namespace, ArgumentParser]:
     parser.add_argument("--repo-suffix", default="",
                         help="append this suffix to GitHub target repo names for this run")
     parser.add_argument("--project", action="append", default=[],
-                        help="scope ADO inventory to this project (repeatable)")
+                        help="scope inventory and selected repos to this ADO project (repeatable)")
     parser.add_argument("--allow-missing-secrets", action="store_true",
                         help="skip the step 4 pause and any unfilled secrets")
     parser.add_argument("--direct", action="store_true",
@@ -69,8 +70,8 @@ def main() -> int:
     setup_logging()
     cfg = load_config(args.env_file)
 
-    if any(n > 1 for n in selected_steps) and not (args.wave or args.repo or args.all):
-        parser.error("Select repos with --wave N, --repo NAME or --all")
+    if any(n > 1 for n in selected_steps) and not (args.wave or args.repo or args.all or args.project):
+        parser.error("Select repos with --wave N, --repo NAME, --project NAME or --all")
     if 6 in selected_steps and not cfg.ado_github_service_connection_id:
         parser.error("Set ADO_GITHUB_SERVICE_CONNECTION_ID in .env")
 
@@ -89,9 +90,12 @@ def main() -> int:
                 selected = select_repos(all_rows, args)
                 if selected:
                     break
+                if args.project and (args.all or not (args.wave or args.repo)):
+                    projects = ", ".join(args.project)
+                    raise SystemExit(f"No repos in {REPOS} match --project {projects!r}")
                 banner("MANUAL STEP: plan the wave")
-                print(f"The selection matches no repos in {REPOS}. Fill in the 'wave' column "
-                      "(or fix --repo), save, then type 'continue'.")
+                print(f"The selection matches no repos in {REPOS}. Check --project/--repo or fill "
+                      "in the 'wave' column, save, then type 'continue'.")
                 if ask("Ready?", ("continue", "abort")) == "abort":
                     raise SystemExit("Aborted by user.")
 

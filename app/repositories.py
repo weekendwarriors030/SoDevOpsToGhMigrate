@@ -26,13 +26,21 @@ def save_repos(path: str | Path, rows: list[dict]) -> None:
 
 
 def select_repos(rows: list[dict], args: argparse.Namespace) -> list[dict]:
-    """Rows matching --wave / --repo (repo or project/repo), or all rows with --all."""
+    """Select repos by wave, name, all, and optionally scope them to ADO projects."""
     if args.all:
-        return rows
-    wanted = {r.lower() for r in args.repo}
-    return [r for r in rows
-            if (args.wave and r["wave"] in args.wave)
-            or r["ado_repo"].lower() in wanted
-            or f"{r['ado_project']}/{r['ado_repo']}".lower() in wanted]
+        selected = rows
+    elif args.project and not (args.wave or args.repo):
+        selected = rows
+    else:
+        wanted = {r.lower() for r in args.repo}
+        selected = [r for r in rows
+                    if (args.wave and r["wave"] in args.wave)
+                    or r["ado_repo"].lower() in wanted
+                    or f"{r['ado_project']}/{r['ado_repo']}".lower() in wanted]
+
+    if args.project:
+        projects = {project.casefold() for project in args.project}
+        selected = [r for r in selected if r["ado_project"].casefold() in projects]
+    return selected
 
 

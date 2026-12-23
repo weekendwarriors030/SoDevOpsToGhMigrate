@@ -73,6 +73,8 @@ python run_migration.py --wave 1 --steps 7-8
 ```
 
 Instead of `--wave N` you can select repos with `--repo name` or `--repo project/name` (both repeatable), or `--all`.
+Pass `--project NAME` (repeatable) to scope inventory and every later step to repos in those ADO projects;
+it can be used by itself, or combined with `--wave`, `--repo`, or `--all` to further limit that selection.
 
 ## Local outputs
 
