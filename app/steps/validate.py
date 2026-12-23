@@ -1,4 +1,4 @@
-"""Validate the selected repos after steps 2-5.
+"""Validate the selected repos after migration steps 2-7.
 
 Checks per repo:
   repo       the GitHub repo exists

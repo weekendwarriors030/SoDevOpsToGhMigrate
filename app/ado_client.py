@@ -131,8 +131,24 @@ class AdoClient:
                 successes.setdefault(build["definition"]["id"], build)
         return successes
 
-    def build_definition(self, project: str, definition_id: int) -> dict:
-        return self._get(f"{quote(project)}/_apis/build/definitions/{definition_id}")
+    def build_definition(self, project: str, definition_id: int,
+                         revision: int | None = None) -> dict:
+        params = {"revision": revision} if revision is not None else {}
+        return self._get(f"{quote(project)}/_apis/build/definitions/{definition_id}", **params)
+
+    def build_definition_revisions(self, project: str, definition_id: int) -> list[dict]:
+        url = f"{self.base}/{quote(project)}/_apis/build/definitions/{definition_id}/revisions"
+        payload = _check(_request(self.s, "GET", url,
+                                  params={"api-version": ADO_API})).json()
+        return payload.get("value", payload) if isinstance(payload, dict) else payload
+
+    def update_build_definition(self, project: str, definition_id: int,
+                                definition: dict) -> dict:
+        url = f"{self.base}/{quote(project)}/_apis/build/definitions/{definition_id}"
+        response = _check(_request(
+            self.s, "PUT", url, params={"api-version": ADO_API}, json=definition
+        ))
+        return response.json()
 
     def all_build_definitions(self, project: str) -> list[dict]:
         return self.build_definitions(project)

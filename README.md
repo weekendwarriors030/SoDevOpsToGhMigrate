@@ -202,11 +202,34 @@ python test_create_pipeline.py --project Software --gh-repo software-billing --d
 
 Remove `--dry-run` to apply the operation. The standalone script prints its result as JSON.
 
-**Step 8 (validation)** checks per repo:
-- the GitHub repo exists;
-- every ADO branch is in GitHub at the same commit (GitHub may be ahead, e.g. because of the step 5 commit);
-- every variable step 4 plans exists with the same value, and every secret exists (secret values can't be read back);
-- every pipeline has a workflow.
+### Roll back a rewired pipeline
+
+Use the build definition ID reported by step 6. The rollback command reads the current
+definition, finds its latest earlier revision whose repository type is `TfsGit`, then
+updates the current definition with that revision's repository block. It keeps the current
+YAML path and other definition settings.
+
+```sh
+python rollback_pipeline.py --project Software --pipeline-id 123 --dry-run
+python rollback_pipeline.py --project Software --pipeline-id 123
+```
+
+If a pipeline has several historical `TfsGit` revisions, choose one explicitly with
+`--source-revision REVISION`. The command uses these Azure DevOps Build REST API calls:
+
+```text
+GET  /{project}/_apis/build/definitions/{pipelineId}?api-version=7.1
+GET  /{project}/_apis/build/definitions/{pipelineId}/revisions?api-version=7.1
+GET  /{project}/_apis/build/definitions/{pipelineId}?revision={sourceRevision}&api-version=7.1
+PUT  /{project}/_apis/build/definitions/{pipelineId}?api-version=7.1
+```
+
+The `PUT` body is the current definition with `repository` replaced by the historical
+`TfsGit` repository object. The ADO PAT needs permission to read and edit build pipelines.
+Azure DevOps recommends getting the existing definition, modifying it, and submitting it
+with `PUT`; see [Definitions - Get](https://learn.microsoft.com/en-us/rest/api/azure/devops/build/definitions/get?view=azure-devops-rest-7.1),
+[Get Definition Revisions](https://learn.microsoft.com/en-us/rest/api/azure/devops/build/definitions/get-definition-revisions?view=azure-devops-rest-7.1),
+and [Definitions - Update](https://learn.microsoft.com/en-us/rest/api/azure/devops/build/definitions/update?view=azure-devops-rest-7.1).
 
 ### Step 7 team access
 
@@ -221,6 +244,12 @@ This runs step 1 and refreshes `output/ado/team_repos.csv` with one row per GitH
 In `output/ado/repos.csv`, enter the team slugs for each repo in `gh_teams`. For example, `payments; platform-star` grants two teams access to that repo. Team names containing `STAR` (case-insensitive) get `admin`. Other teams get `push` for read and write access. Step 7 uses the current GitHub team names to assign roles and applies grants to the selected repos. Blank cells add no grants. Inventory preserves edits to `gh_teams` when rerun.
 
 GitHub grants access directly to each team on each repo. The same team can appear on repo rows from different ADO projects. Manage any revocations separately in GitHub.
+
+**Step 8 (validation)** checks per repo:
+- the GitHub repo exists;
+- every ADO branch is in GitHub at the same commit (GitHub may be ahead, e.g. because of the step 5 commit);
+- every variable step 4 plans exists with the same value, and every secret exists (secret values can't be read back);
+- every pipeline has a workflow.
 
 ## Not migrated
 Cutover (disabling pipelines, locking source repos) is deliberately left out.
