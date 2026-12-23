@@ -9,9 +9,8 @@ from ..cli_helpers import banner
 from ..config import Config
 from ..github_client import GhClient
 from ..migration_context import MigrationContext
-from ..output import step_report
 from . import (add_teams_to_repos, create_ado_pipelines, generate_secrets, inventory,
-               migrate_repos, migrate_variables, placeholder_workflows, validate)
+               migrate_repos, migrate_variables, placeholder_workflows, repo_settings)
 
 STEPS = {
     1: ("Inventory", inventory.run),
@@ -21,10 +20,10 @@ STEPS = {
     5: ("Placeholder workflows", placeholder_workflows.run),
     6: ("Rewire or create Azure Pipelines for GitHub repos", create_ado_pipelines.run),
     7: ("Grant GitHub teams repository access", add_teams_to_repos.run),
-    8: ("Validate", validate.run),
+    8: ("Configure GitHub repository settings", repo_settings.run),
 }
 DEFAULT_STEPS = f"1-{max(STEPS)}"
-DRY_RUN_STEPS = {2, 4, 5, 6, 7}
+DRY_RUN_STEPS = {2, 4, 5, 6, 7, 8}
 
 
 def parse_steps(text: str) -> list[int]:
@@ -50,7 +49,7 @@ def steps(n: int, args: Namespace, cfg: Config, all_rows: list[dict], selected: 
     name, run_step = STEPS[n]
     context = MigrationContext(
         cfg, all_rows, selected, AdoClient(cfg.ado_org_url, cfg.ado_pat),
-        GhClient(cfg.gh_api_url, cfg.gh_org, cfg.gh_token, dry_run=args.dry_run or n == 8),
+        GhClient(cfg.gh_api_url, cfg.gh_org, cfg.gh_token, dry_run=args.dry_run),
     )
     if n == 4 and not args.allow_missing_secrets:
         migrate_variables.secrets_pause(args, context)
@@ -59,8 +58,6 @@ def steps(n: int, args: Namespace, cfg: Config, all_rows: list[dict], selected: 
     code = run_step(args, context)
     if not code or (n == 3 and args.dry_run):
         return
-    if n == 8:
-        raise SystemExit(f"\nValidation found problems - see {step_report(8)}.")
     remaining = ",".join(str(step) for step in args.steps if step >= n)
     raise SystemExit(f"\nStep {n} failed (exit code {code}) - stopped. "
                      f"Fix the problem and resume with --steps {remaining}.")

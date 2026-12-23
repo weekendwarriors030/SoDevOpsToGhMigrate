@@ -193,4 +193,69 @@ class GhClient:
         _check(resp)
         return "created"
 
+    def create_codeowners(self, repo: str, owners: list[str]) -> str:
+        """Create a default CODEOWNERS file without reading existing repo settings/files."""
+        if not owners:
+            raise ValueError("No CODEOWNERS owners configured")
+        content = "* " + " ".join(owners) + "\n"
+        if self.dry_run:
+            return "dry-run"
+        body = {
+            "message": "Add CODEOWNERS",
+            "content": base64.b64encode(content.encode()).decode(),
+        }
+        resp = self._call("PUT", f"{self._repo_path(repo)}/contents/.github/CODEOWNERS",
+                          json=body)
+        if resp.status_code == 422 and "sha" in resp.text.casefold():
+            return "exists"
+        _check(resp)
+        return "created"
+
+    def protect_branch(self, repo: str, branch: str) -> None:
+        """Apply the baseline PR and code-owner review policy to one exact branch."""
+        if self.dry_run:
+            return
+        body = {
+            "required_status_checks": None,
+            "enforce_admins": True,
+            "required_pull_request_reviews": {
+                "dismiss_stale_reviews": True,
+                "require_code_owner_reviews": True,
+                "required_approving_review_count": 1,
+                # Common optional settings:
+                # "require_last_push_approval": True,
+                # "dismissal_restrictions": {"users": [], "teams": [], "apps": []},
+            },
+            "restrictions": None,
+            "allow_force_pushes": False,
+            "allow_deletions": False,
+            # Common optional branch protection settings:
+            # "required_status_checks": {"strict": True, "contexts": ["build / test"]},
+            # "required_linear_history": True,
+            # "required_conversation_resolution": True,
+            # "required_signatures": True,
+            # "block_creations": True,
+            # "restrictions": {"users": [], "teams": ["release-managers"], "apps": []},
+        }
+        path = f"{self._repo_path(repo)}/branches/{quote(branch, safe='')}/protection"
+        _check(self._call("PUT", path, json=body))
+
+    def create_ado_autolink(self, repo: str, ado_org: str) -> None:
+        """Create numeric AB#123 links to the matching Azure Boards work item."""
+        if self.dry_run:
+            return
+        body = {
+            "key_prefix": "AB#",
+            "url_template": f"https://dev.azure.com/{quote(ado_org, safe='')}/_workitems/edit/<num>",
+            "is_alphanumeric": False,
+        }
+        _check(self._call("POST", f"{self._repo_path(repo)}/autolinks", json=body))
+
+    def enable_codeql_default_setup(self, repo: str) -> None:
+        """Enable CodeQL's automatically configured code scanning setup."""
+        if self.dry_run:
+            return
+        _check(self._call("PATCH", f"{self._repo_path(repo)}/code-scanning/default-setup",
+                          json={"state": "configured"}))
+
 

@@ -37,6 +37,7 @@ from ..logging_config import log
 from ..migration_context import MigrationContext
 from ..naming import github_repo_key
 from ..output import step_report
+from ..repo_status import key as status_key, load as load_status, save as save_status
 
 API_VERSION = "7.1"
 PERMISSIONS_API_VERSION = "7.1-preview.1"
@@ -472,6 +473,7 @@ def create_pipelines(cfg: Config, ado: AdoClient, project: str, repos: list[dict
         for key in ("pipeline_name", "pipeline_id", "yaml_file"):
             row[key] = ";".join(result[key] for result in results)
         row["status"] = "failed" if any(r["status"] == "failed" for r in results) else results[0]["status"]
+        row["pipelines_rewired_count"] = sum(result["status"] == "rewired" for result in results)
         row["detail"] = "; ".join(r["detail"] for r in results if r["detail"])
         report.append(row)
 
@@ -489,9 +491,18 @@ def run(args, context: MigrationContext) -> int:
     for project, repos in by_project.items():
         report.extend(create_pipelines(context.cfg, context.ado, project, repos, branch=args.branch,
                                        yaml_path=args.yaml_path, dry_run=args.dry_run))
+    if not args.dry_run:
+        status_rows = load_status()
+        by_source = {status_key(row): row for row in status_rows}
+        for item in report:
+            status = by_source.get(status_key(item))
+            if status is not None:
+                status["pipelines_rewired_count"] = str(item.get("pipelines_rewired_count", 0))
+        if status_rows:
+            save_status(status_rows)
     write_report(step_report(6), report,
                  ["ado_project", "ado_repo", "gh_repo", "pipeline_name", "pipeline_id",
-                  "yaml_file", "status", "detail"])
+                  "yaml_file", "pipelines_rewired_count", "status", "detail"])
     failures = sum(item["status"] == "failed" for item in report)
     log.info("Done: %d repos, %d failed%s", len(report), failures, " (dry run)" if args.dry_run else "")
     return 1 if failures else 0

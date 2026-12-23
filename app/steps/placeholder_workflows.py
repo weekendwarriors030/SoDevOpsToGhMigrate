@@ -17,9 +17,8 @@ Use --direct to commit straight to the default branch instead.
 Without a golden path, the pipeline gets the placeholder workflow as before: committed to the
 default branch, manual trigger only, with an env: block for the pipeline's variables/secrets.
 
-Either way the workflow has the ADO pipeline's name (file .github/workflows/<pipeline-name>.yml),
-so step 8 can validate it. Golden-path workflows proposed as a pull request are only counted by
-step 8 after the pull request is merged.
+Either way the workflow has the ADO pipeline's name (file .github/workflows/<pipeline-name>.yml).
+Golden-path workflows proposed as a pull request become available after the pull request is merged.
 
 Run it after step 4. Pipelines that already have a workflow with the same name are skipped.
 Before starting, the golden paths are checked in GOLDEN_PATH_REPO; a missing one is treated as

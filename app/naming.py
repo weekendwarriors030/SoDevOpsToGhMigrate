@@ -29,6 +29,8 @@ def github_repo_target(row: dict, ado_org: str, org_prefix: bool, suffix: str) -
     base = name
     org = gh_repo_name(ado_org) if ado_org else ""
     if org_prefix and org:
+        if org == "kpn-irma":
+            org = 'Irma'
         parts.append(org)
         if base.casefold().startswith(f"{org}.".casefold()):
             base = base[len(org) + 1:]
@@ -43,7 +45,7 @@ def github_repo_target(row: dict, ado_org: str, org_prefix: bool, suffix: str) -
     suffix_part = suffix.lstrip(".-_")
     if suffix_part:
         parts.append(suffix_part)
-    return ".".join(parts)
+    return "-".join(parts) # convention is -
 
 
 def github_team_role(team_name: str) -> str:

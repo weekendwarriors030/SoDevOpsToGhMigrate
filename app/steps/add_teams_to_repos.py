@@ -10,6 +10,7 @@ from ..logging_config import log
 from ..migration_context import MigrationContext
 from ..naming import github_team_role
 from ..output import REPOS, step_report
+from ..repo_status import key as status_key, load as load_status, save as save_status
 
 REPORT_FIELDS = ["team_slug", "team_name", "role", "ado_project", "ado_repo", "gh_repo",
                  "status", "detail"]
@@ -70,5 +71,19 @@ def run(args, context: MigrationContext) -> int:
         grant.update(status=status, detail=detail)
 
     write_report(step_report(7), grants, REPORT_FIELDS)
+    if not args.dry_run and grants:
+        status_rows = load_status()
+        by_source = {status_key(row): row for row in status_rows}
+        for grant in grants:
+            if grant["status"] != "applied":
+                continue
+            status = by_source.get(status_key(grant))
+            if status is None:
+                continue
+            assigned = [slug for slug in status.get("teams_assigned", "").split(";") if slug]
+            if grant["team_slug"] not in assigned:
+                assigned.append(grant["team_slug"])
+            status["teams_assigned"] = ";".join(assigned)
+        save_status(status_rows)
     log.info("Done: %d team/repo grants, %d failed", len(grants), failures)
     return 1 if failures else 0

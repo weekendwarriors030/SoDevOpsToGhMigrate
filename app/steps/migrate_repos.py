@@ -26,6 +26,7 @@ from ..config import Config
 from ..http import ApiError
 from ..logging_config import log
 from ..migration_context import MigrationContext
+from ..repo_status import key as status_key, load as load_status, save as save_status
 
 
 MIGRATION_WORKERS = 10
@@ -138,6 +139,19 @@ def run(args, context: MigrationContext) -> int:
                 log.error("[failed] %s: %s", row["gh_repo"], missing_detail)
 
     failures = sum(row["status"] == "failed" for row in report)
+    if not args.dry_run:
+        status_rows = load_status()
+        by_source = {status_key(row): row for row in status_rows}
+        for item in report:
+            status = by_source.get(status_key(item))
+            if status is None:
+                continue
+            if item["status"] == "migrated" or (
+                    item["status"] == "skipped" and "already exists" in item["detail"]):
+                status["migrated"] = "true"
+            elif item["status"] == "failed":
+                status["migrated"] = "false"
+        save_status(status_rows)
     write_report(output.step_report(2), report, ["ado_project", "ado_repo", "gh_repo", "status", "detail"])
     log.info("Done: %d targets, %d failed%s", len(report), failures, " (dry run)" if args.dry_run else "")
     return 1 if failures else 0

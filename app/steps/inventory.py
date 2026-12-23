@@ -8,6 +8,7 @@ Writes:
   output/ado/pipelines.csv  one row per ADO pipeline (informational).
   output/ado/failed_pipelines_report.json  definitions and build details for pipelines whose latest run failed.
   output/ado/team_repos.csv  GitHub team slugs and roles.
+  output/repo_status.csv  repo metrics, migration state, and GitHub settings status.
 
 Usage:
     python run_migration.py --steps 1
@@ -36,6 +37,7 @@ from ..migration_context import MigrationContext
 from ..naming import (DUPLICATE_GH_REPO_NOTE, github_repo_target, github_team_role,
                       gh_repo_name)
 from ..repositories import load_repos, save_repos
+from ..repo_status import key as status_key, load as load_status, save as save_status
 from ..secret_files import write_json_file
 
 
@@ -125,12 +127,19 @@ def report_repo_size(row: dict) -> int:
         return 0
 
 
-def report_pipeline_count(row: dict) -> int:
-    raw = row.get("pipeline-count") or row.get("pipelines") or "0"
+def report_count(row: dict, *columns: str) -> int | None:
+    raw = next((row[column] for column in columns
+                if row.get(column) is not None and str(row[column]).strip()), None)
+    if raw is None:
+        return None
     try:
         return int(str(raw).replace(",", "").strip())
     except ValueError:
-        return 0
+        return None
+
+
+def report_pipeline_count(row: dict) -> int:
+    return report_count(row, "pipeline-count", "pipelines") or 0
 
 
 def build_web_url(ado: AdoClient, project: str, build: dict) -> str:
@@ -190,6 +199,7 @@ def inventory_pipelines(ado: AdoClient, project: str) -> tuple[list[dict], list[
 
 def run(args, context: MigrationContext) -> int:
     cfg, ado, gh = context.cfg, context.ado, context.gh
+    prior_status = {status_key(row): row for row in load_status()}
     code, report_repos = run_inventory_report(cfg, args.project)
     if code != 0:
         return code
@@ -203,6 +213,11 @@ def run(args, context: MigrationContext) -> int:
             project_key = project.casefold()
             reported_project_names.setdefault(project_key, project)
             reported_by_project.setdefault(project_key, {})[repo.casefold()] = item
+    inventory_repo_rows = {
+        (project_key, repo_key): item
+        for project_key, project_rows in reported_by_project.items()
+        for repo_key, item in project_rows.items()
+    }
 
     existing = {(r["ado_project"].casefold(), r["ado_repo"].casefold()): r
                 for r in (load_repos(output.REPOS) if output.REPOS.exists() else [])}
@@ -300,6 +315,65 @@ def run(args, context: MigrationContext) -> int:
 
     rows.sort(key=lambda r: (r["ado_project"].lower(), r["ado_repo"].lower()))
     save_repos(output.REPOS, rows)
+
+    status_rows = []
+    for repo_row in scanned_rows:
+        target = github_repo_target(repo_row, cfg.ado_org, cfg.gh_repo_org_prefix,
+                                    args.repo_suffix)
+        previous = prior_status.get((repo_row["ado_project"].casefold(),
+                                     repo_row["ado_repo"].casefold()), {})
+        report_row = inventory_repo_rows.get((repo_row["ado_project"].casefold(),
+                                              repo_row["ado_repo"].casefold()), {})
+        pr_count = report_count(report_row, "pr-count", "pr_count")
+        pipeline_count = report_count(report_row, "pipeline-count", "pipeline_count")
+        if pipeline_count is None:
+            pipeline_count = report_count(report_row, "pipelines")
+        if pipeline_count is None:
+            pipeline_count = report_count(repo_row, "pipelines")
+        last_push_at = (report_row.get("last-push-date")
+                        or report_row.get("last_push_date") or "")
+        inventory_errors = []
+        if not report_row:
+            inventory_errors.append(
+                "Repo missing from raw inventory report; PR count and last-push date unavailable"
+            )
+        else:
+            if pr_count is None:
+                inventory_errors.append("PR count missing from inventory report")
+            if not last_push_at:
+                inventory_errors.append("Last-push date missing from inventory report")
+
+        teams_requested = repo_row.get("gh_teams", "")
+        status = {**previous,
+                  "ado_project": repo_row["ado_project"],
+                  "ado_repo": repo_row["ado_repo"],
+                  "ado_repo_id": repo_row.get("ado_repo_id") or "",
+                  "ado_pipeline_count": pipeline_count if pipeline_count is not None else "",
+                  "ado_pr_count": pr_count,
+                  "ado_last_push_at": last_push_at,
+                  "ado_default_branch": repo_row.get("ado_default_branch", ""),
+                  "gh_default_branch": repo_row.get("ado_default_branch", ""),
+                  "gh_repo": target,
+                  "migrated": str(bool(target and gh.repo_exists(target))).lower(),
+                  "teams_requested": teams_requested,
+                  "teams_assigned": previous.get("teams_assigned", ""),
+                  "pipelines_rewired_count": previous.get("pipelines_rewired_count", ""),
+                  "codeowners_owners_requested": previous.get(
+                      "codeowners_owners_requested", teams_requested),
+                  "inventory_errors": "; ".join(inventory_errors)}
+        for field in ("codeowners", "protected", "autolink", "codeql"):
+            status[field] = previous.get(field, "false") or "false"
+        status.setdefault("settings_updated_at", "")
+        status.setdefault("settings_errors", "")
+        status_rows.append(status)
+
+    # Project-scoped inventory runs keep status for repos in other projects.
+    if args.project:
+        refreshed = {status_key(row) for row in status_rows}
+        status_rows.extend(row for old_key, row in prior_status.items() if old_key not in refreshed)
+    save_status(status_rows)
+    log.info("Wrote %s: %d ADO repositories", output.REPO_STATUS, len(status_rows))
+
     write_report(output.ADO / "pipelines.csv", pipelines, PIPELINE_FIELDS)
     failure_report = output.ADO / "failed_pipelines_report.json"
     write_json_file(failure_report, {"pipelines": failed_pipelines})
