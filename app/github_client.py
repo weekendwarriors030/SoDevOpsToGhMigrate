@@ -28,6 +28,7 @@ class GhClient:
         })
         self._repos: dict[str, dict | None] = {}
         self._repo_names: set[str] | None = None
+        self._repo_ids: dict[str, int | None] = {}
         self._keys: dict[str, tuple[str, str]] = {}
         self._envs: set[tuple[str, str]] = set()
         self._workflows: dict[str, list[dict]] = {}
@@ -40,7 +41,14 @@ class GhClient:
 
     def repo_names(self, *, refresh: bool = False) -> set[str]:
         if self._repo_names is None or refresh:
-            self._repo_names = OrganizationRepos(self.api, self.org, self.s).load_names()
+            repositories = OrganizationRepos(self.api, self.org, self.s).load_repositories()
+            self._repo_names = set(repositories)
+            self._repo_ids = {}
+            for name, repository in repositories.items():
+                try:
+                    self._repo_ids[name] = int(repository["repo_id"])
+                except (KeyError, TypeError, ValueError):
+                    self._repo_ids[name] = None
         return self._repo_names
 
     def repo_exists(self, repo: str) -> bool:
@@ -56,6 +64,13 @@ class GhClient:
         return self._repos[repo]
 
     def repo_id(self, repo: str) -> int | None:
+        self.repo_names()
+        repo_key = repo.casefold()
+        if repo_key not in self._repo_names:
+            return None
+        cached_id = self._repo_ids.get(repo_key)
+        if cached_id is not None:
+            return cached_id
         info = self.repo(repo)
         return info["id"] if info else None
 

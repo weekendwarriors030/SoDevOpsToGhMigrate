@@ -137,7 +137,8 @@ pages of 100 repositories ordered by creation time, oldest first. Each page is c
 15 minutes. When a repository is created, full earlier pages can be reused while the growing tail is fetched.
 Step 2 verifies newly migrated repositories together against a fresh count.
 
-The CSV records the repository name, visibility, archive and fork flags, and creation time.
+The CSV records the repository name, GitHub repository ID, visibility, archive and fork flags,
+and creation time.
 Team memberships and Actions run results require separate lookups and are omitted. The snapshot
 is reused while the count matches, so renames and metadata changes can remain stale.
 
@@ -188,6 +189,9 @@ It also works like this:
 With `--trigger`, each placeholder runs once (it only echoes a message), so it shows up with a run in the **Actions** tab; this also works for placeholders that already exist. Replace the job steps with the real pipeline later. Pipelines that build repos outside Azure Repos (e.g. GitHub-hosted) aren't in `output/ado/repos.csv` and are skipped.
 
 **Step 6 (Azure Pipelines)** lists build definitions once per selected ADO project.
+Before listing definitions or calling `gh ado2gh rewire-pipeline`, step 6 checks each GitHub
+target against the repository snapshot CSV produced by earlier steps. Missing targets are reported
+as skipped. The report includes the GitHub repository ID from that snapshot.
 
 | Setting | Existing pipeline in the source project | Action |
 |---|---|---|

@@ -32,6 +32,7 @@ from requests.exceptions import RequestException
 from ..ado_client import AdoClient
 from ..cli_helpers import run_ado2gh, write_report
 from ..config import Config
+from ..github_client import GhClient
 from ..http import ApiError, _check, _request
 from ..logging_config import log
 from ..migration_context import MigrationContext
@@ -274,12 +275,18 @@ def rewire_pipeline(cfg: Config, project: str, gh_repo: str, definition: dict, *
     pipeline_id = str(definition["id"])
     fields = {"pipeline_name": definition["name"], "pipeline_id": pipeline_id,
               "yaml_file": pipeline_yaml_file(definition)}
-    command = ["rewire-pipeline", "--ado-org", cfg.ado_org, "--ado-team-project", project,
-               "--ado-pipeline-id", pipeline_id, "--github-org", cfg.gh_org,
-               "--github-repo", gh_repo, "--service-connection-id", cfg.ado_github_service_connection_id,
-               "--target-api-url", cfg.gh_api_url]
+    command = [
+        "rewire-pipeline",
+        "--ado-org", cfg.ado_org,
+        "--ado-team-project", project,
+        "--ado-pipeline-id", pipeline_id,
+        "--github-org", cfg.gh_org,
+        "--github-repo", gh_repo,
+        "--service-connection-id", cfg.ado_github_service_connection_id,
+    ]
     if dry_run:
-        # The extension's own --dry-run temporarily rewires the pipeline and queues a build.
+        # Step-level dry-run previews this command without invoking the extension's
+        # own --dry-run, which temporarily rewires the pipeline and queues a build.
         return {**fields, "status": "dry-run", "detail": shlex.join(["gh", "ado2gh", *command])}
     try:
         result = run_ado2gh(cfg, command)
@@ -400,26 +407,64 @@ def copy_clone_permissions(ado: AdoClient, project: str, by_group: dict[int, lis
 
 def create_pipelines(cfg: Config, ado: AdoClient, project: str, repos: list[dict], *,
                      overwrite: bool | None = None, branch: str | None = None,
-                     yaml_path: str | None = None, dry_run: bool = False) -> list[dict]:
+                     yaml_path: str | None = None, dry_run: bool = False,
+                     github: GhClient | None = None) -> list[dict]:
     """Create or rewire pipelines for selected repos in one Azure DevOps project."""
     if overwrite is None:
         overwrite = env_bool("OVERWRITE_PIPELINE", default=True)
+
+    report = []
+    eligible_repos = []
+    for repo in repos:
+        item = {**repo}
+        if github is not None:
+            try:
+                repo_id = github.repo_id(item["gh_repo"])
+            except (ApiError, RequestException) as exc:
+                report.append({
+                    "ado_project": project, "ado_repo": item["ado_repo"],
+                    "gh_repo": item["gh_repo"], "gh_repo_id": "",
+                    "pipeline_name": "", "pipeline_id": "", "yaml_file": "",
+                    "pipelines_rewired_count": 0, "status": "failed",
+                    "detail": f"Could not check whether GitHub repo exists: {exc}",
+                })
+                continue
+            if repo_id is None:
+                report.append({
+                    "ado_project": project, "ado_repo": item["ado_repo"],
+                    "gh_repo": item["gh_repo"], "gh_repo_id": "",
+                    "pipeline_name": "", "pipeline_id": "", "yaml_file": "",
+                    "pipelines_rewired_count": 0, "status": "skipped",
+                    "detail": "GitHub repo does not exist; skipped pipeline operation",
+                })
+                continue
+            item["gh_repo_id"] = str(repo_id)
+        else:
+            item.setdefault("gh_repo_id", "")
+        eligible_repos.append(item)
+
+    if not eligible_repos:
+        return report
+
     try:
         definitions = [dict(item) for item in ado.build_definitions(project)]
     except (ApiError, RequestException) as exc:
         detail = f"Could not list pipeline definitions in {project}: {exc}"
         log.error(detail)
-        return [{"ado_project": project, "ado_repo": repo["ado_repo"], "gh_repo": repo["gh_repo"],
-                 "pipeline_name": "", "pipeline_id": "", "yaml_file": "", "status": "failed",
-                 "detail": detail} for repo in repos]
+        report.extend({"ado_project": project, "ado_repo": repo["ado_repo"],
+                       "gh_repo": repo["gh_repo"], "gh_repo_id": repo.get("gh_repo_id", ""),
+                       "pipeline_name": "", "pipeline_id": "", "yaml_file": "",
+                       "pipelines_rewired_count": 0, "status": "failed", "detail": detail}
+                      for repo in eligible_repos)
+        return report
     permissions = None
     by_group: dict[int, list[int]] = {}
     by_source: dict[int, list[int]] = {}
     clone_reports: dict[int, dict] = {}
-    report = []
-    for repo in repos:
+    for repo in eligible_repos:
         gh_repo = repo["gh_repo"]
-        row = {"ado_project": project, "ado_repo": repo["ado_repo"], "gh_repo": gh_repo}
+        row = {"ado_project": project, "ado_repo": repo["ado_repo"], "gh_repo": gh_repo,
+               "gh_repo_id": repo.get("gh_repo_id", "")}
         sources, targets = matching_pipelines(definitions, project, repo, cfg.gh_org)
         matches = (sources or targets) if overwrite else sources
         results = []
@@ -490,7 +535,8 @@ def run(args, context: MigrationContext) -> int:
     report = []
     for project, repos in by_project.items():
         report.extend(create_pipelines(context.cfg, context.ado, project, repos, branch=args.branch,
-                                       yaml_path=args.yaml_path, dry_run=args.dry_run))
+                                       yaml_path=args.yaml_path, dry_run=args.dry_run,
+                                       github=getattr(context, "gh", None)))
     if not args.dry_run:
         status_rows = load_status()
         by_source = {status_key(row): row for row in status_rows}
@@ -501,7 +547,7 @@ def run(args, context: MigrationContext) -> int:
         if status_rows:
             save_status(status_rows)
     write_report(step_report(6), report,
-                 ["ado_project", "ado_repo", "gh_repo", "pipeline_name", "pipeline_id",
+                 ["ado_project", "ado_repo", "gh_repo", "gh_repo_id", "pipeline_name", "pipeline_id",
                   "yaml_file", "pipelines_rewired_count", "status", "detail"])
     failures = sum(item["status"] == "failed" for item in report)
     log.info("Done: %d repos, %d failed%s", len(report), failures, " (dry run)" if args.dry_run else "")

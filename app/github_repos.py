@@ -19,7 +19,7 @@ from .output import GH_REPOS
 
 PAGE_SIZE = 100
 PAGE_TTL = 15 * 60
-FIELDS = ("name", "visibility", "archived", "fork", "created_at")
+FIELDS = ("name", "repo_id", "visibility", "archived", "fork", "created_at")
 
 COUNT_QUERY = """
 query($org: String!) {
@@ -33,7 +33,7 @@ query($org: String!, $size: Int!, $after: String) {
     repositories(first: $size, after: $after, ownerAffiliations: [OWNER],
                  orderBy: {field: CREATED_AT, direction: ASC}) {
       totalCount
-      nodes { name visibility archived: isArchived fork: isFork created_at: createdAt }
+      nodes { name repo_id: fullDatabaseId visibility archived: isArchived fork: isFork created_at: createdAt }
       pageInfo { endCursor hasNextPage }
     }
   }
@@ -50,16 +50,17 @@ def _atomic_writer(path: Path):
         temp.replace(path)
 
 
-def _snapshot_names(path: Path, count: int) -> set[str] | None:
+def _snapshot_repositories(path: Path, count: int) -> dict[str, dict] | None:
     try:
         with path.open(encoding="utf-8-sig", newline="") as stream:
             reader = csv.DictReader(stream, strict=True)
-            if "name" not in (reader.fieldnames or []):
+            if not {"name", "repo_id"}.issubset(reader.fieldnames or []):
                 return None
-            names = [(row["name"] or "").casefold() for row in reader]
+            rows = list(reader)
+        names = [(row["name"] or "").casefold() for row in rows]
         unique = set(names)
         if "" not in unique and len(names) == len(unique) == count:
-            return unique
+            return dict(zip(names, rows, strict=True))
     except (FileNotFoundError, UnicodeError, csv.Error):
         pass
     return None
@@ -110,6 +111,8 @@ class OrganizationRepos:
             page = _cached_page(path, after, count, size) if use_cached_pages else None
             if page is None:
                 page = self._query(PAGE_QUERY, size=PAGE_SIZE, after=after)
+                for node in page["nodes"]:
+                    node.setdefault("repo_id", "")
                 more = offset + size < count
                 info = page["pageInfo"]
                 if (page["totalCount"] != count or len(page["nodes"]) != size
@@ -126,14 +129,14 @@ class OrganizationRepos:
             return rows
         return None
 
-    def load_names(self) -> set[str]:
+    def load_repositories(self) -> dict[str, dict]:
         for attempt in range(2):
             count = self._query(COUNT_QUERY)["totalCount"]
             path = self.directory / f"{count}.csv"
-            names = _snapshot_names(path, count)
-            if names is not None:
+            repositories = _snapshot_repositories(path, count)
+            if repositories is not None:
                 log.info("Using %s for GitHub repository checks", path)
-                return names
+                return repositories
             log.info("Loading %d GitHub repositories for %s in creation order", count, self.org)
             rows = self._collect(count, use_cached_pages=(attempt == 0))
             if rows is not None:
@@ -142,6 +145,9 @@ class OrganizationRepos:
                     writer.writeheader()
                     writer.writerows(rows)
                 log.info("Wrote %d GitHub repositories to %s", count, path)
-                return {row["name"].casefold() for row in rows}
+                return {row["name"].casefold(): row for row in rows}
             log.warning("GitHub repository pages did not match the count or creation order for %s", self.org)
         raise ApiError(f"Could not build a consistent GitHub repository list for {self.org}")
+
+    def load_names(self) -> set[str]:
+        return set(self.load_repositories())
