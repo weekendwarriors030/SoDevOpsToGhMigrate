@@ -269,6 +269,37 @@ def command_error(result: subprocess.CompletedProcess) -> str:
             or f"Command exited with code {result.returncode}")
 
 
+def ensure_yaml_pr_trigger(ado: AdoClient, project: str, pipeline_id: int) -> dict:
+    """Add a YAML-sourced pull request trigger to a GitHub-backed definition if missing."""
+    definition = ado.build_definition(project, pipeline_id)
+    repository_type = str((definition.get("repository") or {}).get("type", "")).casefold()
+    if repository_type not in {"github", "githubenterprise"}:
+        raise ApiError(f"Pipeline {pipeline_id} is not connected to a GitHub repository")
+    triggers = definition.get("triggers") or []
+    if not isinstance(triggers, list):
+        raise ApiError(f"Pipeline {pipeline_id} has an invalid triggers value")
+    if any(str(trigger.get("triggerType", "")).casefold() == "pullrequest"
+           for trigger in triggers if isinstance(trigger, dict)):
+        return {"status": "already-enabled", "pipeline_id": pipeline_id}
+
+    trigger = {
+        # settingsSourceType 2 leaves branch and path filtering to the YAML file.
+        "branchFilters": [],
+        "pathFilters": [],
+        "settingsSourceType": 2,
+        "triggerType": "pullRequest",
+    }
+    updated = deepcopy(definition)
+    updated["triggers"] = [*triggers, trigger]
+    saved = ado.update_build_definition(project, pipeline_id, updated)
+    saved_triggers = saved.get("triggers") or []
+    if not any(str(item.get("triggerType", "")).casefold() == "pullrequest"
+               for item in saved_triggers if isinstance(item, dict)):
+        raise ApiError(f"Pipeline {pipeline_id} update did not retain its pullRequest trigger")
+    return {"status": "updated", "pipeline_id": pipeline_id,
+            "revision": saved.get("revision")}
+
+
 def rewire_pipeline(cfg: Config, project: str, gh_repo: str, definition: dict, *,
                     dry_run: bool) -> dict:
     """Point an existing definition at GitHub in place, preserving its ID and YAML path."""
@@ -486,6 +517,9 @@ def create_pipelines(cfg: Config, ado: AdoClient, project: str, repos: list[dict
                 if overwrite:
                     result = rewire_pipeline(cfg, project, gh_repo, definition, dry_run=dry_run)
                     if result["status"] == "rewired":
+                        # The rewire extension does not register the YAML PR trigger.
+                        # Uncomment after deciding to enable PR validation for rewired pipelines.
+                        # ensure_yaml_pr_trigger(ado, project, source_id)
                         summary["repository"] = target_repository
                 else:
                     if permissions is None:
