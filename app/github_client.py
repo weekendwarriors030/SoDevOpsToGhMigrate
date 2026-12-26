@@ -209,12 +209,18 @@ class GhClient:
         return "created"
 
     def create_codeowners(self, repo: str, owners: list[str]) -> str:
-        """Create a default CODEOWNERS file without reading existing repo settings/files."""
+        """Create a default CODEOWNERS file unless one already exists in a valid location."""
         if not owners:
             raise ValueError("No CODEOWNERS owners configured")
         content = "* " + " ".join(owners) + "\n"
         if self.dry_run:
             return "dry-run"
+        for path in (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"):
+            existing = self._call("GET", f"{self._repo_path(repo)}/contents/{quote(path)}")
+            if existing.ok:
+                return "exists"
+            if existing.status_code != 404:
+                _check(existing)
         body = {
             "message": "Add CODEOWNERS",
             "content": base64.b64encode(content.encode()).decode(),

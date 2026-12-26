@@ -1,3 +1,4 @@
 requests>=2.31
 python-dotenv>=1.0
 PyNaCl>=1.5
+ruamel.yaml>=0.18.17,<0.19

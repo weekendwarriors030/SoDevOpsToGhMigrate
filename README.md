@@ -12,7 +12,7 @@ Application code lives under `app/`. Azure DevOps and GitHub clients, configurat
 | 2 | Migrates Git repos with `gh ado2gh migrate-repo`. |
 | 3 | Exports variable groups and pipeline variables to `output/ado/secrets.json`, with placeholders for secrets. |
 | 4 | Creates GitHub variables, secrets, and environments. |
-| 5 | Creates GitHub Actions workflows for ADO pipelines. |
+| 5 | Prepares migration PRs, updates mapped Azure template resources, and proposes golden-path workflows. |
 | 6 | Rewires, clones, or creates Azure Pipelines for the migrated GitHub repos. |
 | 7 | Grants existing GitHub teams repo access with `gh ado2gh add-team-to-repo`. |
 | 8 | Applies baseline GitHub repository settings and records status in `output/repo_status.csv`. |
@@ -36,7 +36,7 @@ python run_migration.py --wave 1 --dry-run     # preview remote changes, includi
 
 If a step fails, the runner stops and tells you which `--steps` to resume with. Other options:
 - `--repo NAME` or `--all` instead of `--wave`
-- `--no-trigger`: don't run the placeholder workflows once
+- `--no-trigger`: don't dispatch generated/existing golden-path workflows once
 
 Run `python run_migration.py --help` for all options, including workflow settings, and Azure Pipelines overrides.
 
@@ -83,8 +83,10 @@ it can be used by itself, or combined with `--wave`, `--repo`, or `--all` to fur
 | `output/ado/` | Editable repository plan, pipeline and team inventories, failed pipeline details, and the secrets export and its backups |
 | `output/repo_status.csv` | ADO repo metrics, migration and team status, and GitHub settings applied by step 8 |
 | `output/ado/inventory/` | Raw CSVs and the completion marker for each inventory export |
+| `output/ado/pipelines/` | Rewritten Azure Pipelines YAML previews from step 5 dry runs; these files remain Azure Pipelines files in the migration PR |
 | `output/gh/repos/{org-slug}/` | Repository count snapshots and cached responses in `pages/` |
-| `output/gh/workflows/` | YAML previews from step 5 dry runs |
+| `output/gh/workflows/` | Golden-path workflow and basic GitHub Actions workflow previews from step 5 dry runs |
+| `output/gh/migration/` | Other GitHub migration file previews, such as `CODEOWNERS` |
 | `output/progress/` | Per-step CSV reports |
 | `output/logs/` | CLI logs, grouped by run for inventory exports |
 
@@ -180,13 +182,9 @@ It also works like this:
 - Existing values are overwritten, and missing ones are created.
 - Groups referenced only inside YAML (`- group: x`) aren't detected as linked; add them to `mapping.json`.
 
-**Step 5 (placeholder workflows)** commits `.github/workflows/<pipeline-name>.yml` to the default branch for every ADO pipeline of the selected repos that has no workflow with the same name yet. Each placeholder:
-- has the exact ADO pipeline name;
-- runs only manually (`workflow_dispatch`);
-- uses the pipeline's GitHub environment if step 4 created one;
-- has an `env:` block referencing every variable and secret the pipeline uses (`vars.X` / `secrets.X`), based on what exists in GitHub.
+**Step 5 (migration PRs and golden-path workflows)** scans the YAML paths configured by ADO pipelines. It reports repository resources and proposes mapped `git` template resources as GitHub resources, preserving YAML comments with a round-trip parser. The source mapping comes from `output/ado/repos.csv`; unrecognized references and files that cannot be parsed are recorded in `output/progress/step5_template_refs.csv`.
 
-With `--trigger`, each placeholder runs once (it only echoes a message), so it shows up with a run in the **Actions** tab; this also works for placeholders that already exist. Replace the job steps with the real pipeline later. Pipelines that build repos outside Azure Repos (e.g. GitHub-hosted) aren't in `output/ado/repos.csv` and are skipped.
+Step 5 also proposes a root `CODEOWNERS` file using the repo's `gh_teams` and a basic PR validation workflow, when those files do not already exist. These files and the YAML updates go into one PR per repo on a date-stamped `gh-migration-*` branch. Run step 5 with `--dry-run` first to inspect the proposed YAML and the source mapping report. Placeholder workflows for ADO pipelines without a golden path are currently disabled. Golden-path workflows continue to use their separate PR flow.
 
 **Step 6 (Azure Pipelines)** lists build definitions once per selected ADO project.
 Before listing definitions or calling `gh ado2gh rewire-pipeline`, step 6 checks each GitHub

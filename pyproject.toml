@@ -5,6 +5,7 @@ requires-python = ">=3.14"
 dependencies = [
     "pynacl>=1.6.2",
     "python-dotenv>=1.2.4",
+    "ruamel.yaml>=0.18.17,<0.19",
     "requests>=2.34.2",
     "azure-devops>=7.1.0b4",
 ]

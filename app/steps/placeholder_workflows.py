@@ -1,4 +1,4 @@
-"""Create a GitHub Actions workflow for every ADO pipeline of the selected repos.
+"""Prepare migration pull requests and golden-path workflows for selected repos.
 
 Per repo, the type of application is detected from the files in the migrated GitHub repo:
   nuget       .NET library (.csproj without Web SDK)
@@ -14,8 +14,8 @@ migratie/golden-path), so a person reviews them before they replace the ADO pipe
 The pull request runs the workflow right away, so you see whether it's green before merging.
 Use --direct to commit straight to the default branch instead.
 
-Without a golden path, the pipeline gets the placeholder workflow as before: committed to the
-default branch, manual trigger only, with an env: block for the pipeline's variables/secrets.
+Placeholder workflows are currently disabled. Step 5 also proposes Azure Pipelines template
+source updates, a basic PR validation workflow, and CODEOWNERS in a date-stamped PR.
 
 Either way the workflow has the ADO pipeline's name (file .github/workflows/<pipeline-name>.yml).
 Golden-path workflows proposed as a pull request become available after the pull request is merged.
@@ -24,6 +24,8 @@ Run it after step 4. Pipelines that already have a workflow with the same name a
 Before starting, the golden paths are checked in GOLDEN_PATH_REPO; a missing one is treated as
 "no golden path" instead of creating workflows that would fail.
 Dry runs write previews to output/gh/workflows/step5_<repo>_<file>.yml.
+Rewritten Azure Pipelines YAML previews are written to output/ado/pipelines/;
+the migration PR keeps each file at its existing repository path so ADO continues to use it.
 
 .env settings (all optional):
     GOLDEN_PATH_REPO=pipeline-templates    repo with the reusable workflows (same org)
@@ -41,7 +43,12 @@ import base64
 import json
 import os
 import re
+from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import quote
+
+from requests.exceptions import RequestException
+from ruamel.yaml.error import YAMLError
 
 from .. import output
 from ..ado_client import AdoClient
@@ -51,6 +58,7 @@ from ..http import ApiError, _check
 from ..logging_config import log
 from ..migration_context import MigrationContext
 from ..naming import gh_name, slugify
+from ..pipeline_yaml import transform_yaml
 from ..repo_index import RepoIndex
 from ..secret_files import is_split_entry, read_json_file
 
@@ -258,35 +266,120 @@ def available_golden_paths(gh: GhClient, repo: str, ref: str) -> dict[str, str]:
     return found
 
 
-def ensure_branch(gh: GhClient, repo: str, base: str) -> None:
+def ensure_branch(gh: GhClient, repo: str, base: str, branch: str = PR_BRANCH) -> None:
     rp = gh._repo_path(repo)
-    if gh._call("GET", f"{rp}/git/ref/heads/{quote(PR_BRANCH, safe='')}").ok:
+    if gh._call("GET", f"{rp}/git/ref/heads/{quote(branch, safe='')}").ok:
         return
     sha = _check(gh._call("GET", f"{rp}/git/ref/heads/{quote(base, safe='')}")).json()["object"]["sha"]
-    _check(gh._call("POST", f"{rp}/git/refs", json={"ref": f"refs/heads/{PR_BRANCH}", "sha": sha}))
+    _check(gh._call("POST", f"{rp}/git/refs", json={"ref": f"refs/heads/{branch}", "sha": sha}))
 
 
 def put_file(gh: GhClient, repo: str, path: str, content: str, message: str, branch: str) -> str:
     body = {"message": message, "content": base64.b64encode(content.encode()).decode(),
             "branch": branch}
+    existing = gh._call("GET", f"{gh._repo_path(repo)}/contents/{quote(path)}",
+                        params={"ref": branch})
+    if existing.ok:
+        current = _check(existing).json()
+        current_content = base64.b64decode(current.get("content", "")).decode("utf-8", "replace")
+        if current_content == content:
+            return "unchanged"
+        body["sha"] = current["sha"]
+    elif existing.status_code != 404:
+        _check(existing)
     resp = gh._call("PUT", f"{gh._repo_path(repo)}/contents/{quote(path)}", json=body)
-    if resp.status_code == 422 and "sha" in resp.text:
-        return "exists"
     _check(resp)
-    return "created"
+    return "updated" if "sha" in body else "created"
 
 
-def ensure_pull_request(gh: GhClient, repo: str, base: str, body: str) -> str:
+def ensure_pull_request(gh: GhClient, repo: str, base: str, body: str,
+                        *, branch: str = PR_BRANCH,
+                        title: str = "GitHub Actions workflows (golden path)") -> str:
     rp = gh._repo_path(repo)
     resp = gh._call("POST", f"{rp}/pulls", json={
-        "title": "GitHub Actions workflows (golden path)", "head": PR_BRANCH, "base": base,
+        "title": title, "head": branch, "base": base,
         "body": body})
     if resp.status_code == 422:
         existing = _check(gh._call("GET", f"{rp}/pulls", params={
-            "head": f"{gh.org}:{PR_BRANCH}", "state": "open"})).json()
+            "head": f"{gh.org}:{branch}", "state": "open"})).json()
         if existing:
             return existing[0]["html_url"]
     return _check(resp).json()["html_url"]
+
+
+def migration_template(name: str) -> str:
+    path = Path(__file__).resolve().parents[2] / "templates" / "step5" / name
+    return path.read_text(encoding="utf-8")
+
+
+def prepare_repository_migration(gh: GhClient, repo: str, base: str,
+                                yaml_paths: dict[str, str], source_index: RepoIndex,
+                                gh_org: str, endpoint: str,
+                                teams: str) -> tuple[dict[str, tuple[str, str]], list[dict]]:
+    """Prepare YAML, CODEOWNERS and validation workflow changes for one repo."""
+    files: dict[str, tuple[str, str]] = {}
+    report = []
+    repo_info = gh.repo(repo)
+    if repo_info is None:
+        return files, [{"gh_repo": repo, "path": "", "status": "repo-missing",
+                        "detail": "GitHub repository not found"}]
+
+    for path, project in sorted(yaml_paths.items()):
+        response = gh._call("GET", f"{gh._repo_path(repo)}/contents/{quote(path)}",
+                            params={"ref": base})
+        if response.status_code == 404:
+            report.append({"gh_repo": repo, "path": path, "status": "file-missing",
+                           "detail": f"pipeline YAML not found on {base}"})
+            continue
+        text = base64.b64decode(_check(response).json().get("content", "")).decode(
+            "utf-8", "replace")
+
+        def resolve(source_project: str, source_repo: str):
+            return source_index.for_name(source_project, source_repo)
+
+        try:
+            transformed, changed, refs = transform_yaml(text, project, resolve, gh_org, endpoint)
+        except YAMLError as exc:
+            report.append({"gh_repo": repo, "path": path, "status": "parse-error",
+                           "detail": str(exc).splitlines()[0] if str(exc) else "invalid YAML"})
+            continue
+        for ref in refs:
+            status = ref.get("status", "unchanged")
+            detail = (f"{ref.get('type') or '(implicit type)'} "
+                      f"{ref.get('source_candidate') or '(unnamed)'}"
+                      f" -> {ref.get('github_name', '')}")
+            if ref.get("source_inferred"):
+                detail += " (source inferred from project and repository alias)"
+            if not ref.get("template_reference"):
+                detail += " (resource alias is not used by a template include)"
+            report.append({"gh_repo": repo, "path": path, "alias": ref.get("alias", ""),
+                           "status": status, "detail": detail})
+        if changed:
+            files[path] = (transformed, "Migrate Azure Pipelines repository resources")
+
+    tree = gh._call("GET", f"{gh._repo_path(repo)}/git/trees/{quote(base, safe='')}",
+                    params={"recursive": "1"})
+    existing_paths = {item.get("path") for item in _check(tree).json().get("tree", [])
+                      if item.get("type") == "blob"}
+
+    if ".github/workflows/basic-validation.yml" not in existing_paths:
+        content = migration_template("basic-validation.yml").replace("@@BASE_BRANCH@@", base)
+        files[".github/workflows/basic-validation.yml"] = (
+            content, "Add basic GitHub Actions PR validation")
+
+    codeowners_paths = {"CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS"}
+    if not existing_paths.intersection(codeowners_paths):
+        owner_list = [part.strip() for part in (teams or "").split(";") if part.strip()]
+        owners = " ".join(owner if owner.startswith("@") else f"@{gh_org}/{owner}"
+                           for owner in owner_list)
+        if owners:
+            content = migration_template("CODEOWNERS").replace("@@OWNERS@@", owners)
+            files["CODEOWNERS"] = (content, "Add CODEOWNERS")
+        else:
+            report.append({"gh_repo": repo, "path": "CODEOWNERS", "status": "no-teams",
+                           "detail": "no gh_teams configured; CODEOWNERS not generated"})
+
+    return files, report
 
 
 # --------------------------------------------------------------------------- main
@@ -306,6 +399,10 @@ def run(args, context: MigrationContext) -> int:
     report, failures = [], 0
     detected: dict[str, tuple[str, dict, str]] = {}
     pr_files: dict[str, list[tuple[str, str, dict]]] = {}  # repo -> [(path, content, entry)]
+    pipeline_yaml_paths: dict[str, dict[str, str]] = {}
+    stamp = datetime.now(timezone.utc)
+    migration_branch = f"gh-migration-20261226T092413Z" #-{stamp.strftime('%Y%m%dT%H%M%SZ')}"
+    migration_title = f"[{stamp.strftime('%Y-%m-%d %H:%M UTC')}] GitHub migration preparation"
 
     for project in sorted({r["ado_project"] for r in selected}):
         log.info("Project: %s", project)
@@ -322,6 +419,10 @@ def run(args, context: MigrationContext) -> int:
             if not row:
                 continue
             repo = row["gh_repo"]
+            process = d.get("process") or {}
+            yaml_path = process.get("yamlFilename")
+            if yaml_path:
+                pipeline_yaml_paths.setdefault(repo, {})[yaml_path] = project
             path = f".github/workflows/{slugify(d['name'])}.yml"
             if (repo, path) in planned_paths:
                 path = f".github/workflows/{slugify(d['name'])}-{d['id']}.yml"
@@ -358,6 +459,14 @@ def run(args, context: MigrationContext) -> int:
                 log.info("%s: %s (%s)", repo, detected[repo][0], detected[repo][2])
             archetype, params, reason = detected[repo]
 
+            if archetype not in golden:
+                why = (f"golden path '{archetype}' missing in {templates_repo}"
+                       if archetype in GOLDEN_PATHS else f"'{archetype}' ({reason})")
+                report.append({**entry, "type": "placeholder", "status": "placeholder-disabled",
+                               "detail": f"placeholder workflow generation disabled: {why}"})
+                log.info("[placeholder-disabled] %s -> %s/%s", d["name"], repo, path)
+                continue
+
             environment = d["name"] if d["name"] in gh.environments(repo) else None
             variables, secrets = gh.repo_visible_names(repo, environment)
             used = used_variables(project, d, groups, authorized, secrets_file)
@@ -369,18 +478,11 @@ def run(args, context: MigrationContext) -> int:
             if environment:
                 detail += f", environment '{environment}'"
 
-            if archetype in golden:
-                uses = (f"{cfg.gh_org}/{templates_repo}/.github/workflows/"
-                        f"{golden[archetype]}@{templates_ref}")
-                content = render_golden(project, d, archetype, params, uses, base, environment,
-                                        used, variables, secrets)
-                kind = "golden path"
-            else:
-                why = (f"golden path '{archetype}' missing in {templates_repo}"
-                       if archetype in GOLDEN_PATHS else f"'{archetype}' ({reason})")
-                content = render_placeholder(project, d, environment, used, variables, secrets,
-                                             why)
-                kind = "placeholder"
+            uses = (f"{cfg.gh_org}/{templates_repo}/.github/workflows/"
+                    f"{golden[archetype]}@{templates_ref}")
+            content = render_golden(project, d, archetype, params, uses, base, environment,
+                                    used, variables, secrets)
+            kind = "golden path"
             entry["type"] = kind
 
             if args.dry_run:
@@ -396,9 +498,7 @@ def run(args, context: MigrationContext) -> int:
                 continue
 
             try:
-                message = (f"Add golden-path workflow ({archetype}) for ADO pipeline {d['name']}"
-                           if kind == "golden path"
-                           else f"Add placeholder workflow for ADO pipeline {d['name']}")
+                message = f"Add golden-path workflow ({archetype}) for ADO pipeline {d['name']}"
                 status = gh.create_file(repo, path, content, message)
                 if args.trigger:
                     gh.dispatch_workflow(repo, path)
@@ -408,6 +508,96 @@ def run(args, context: MigrationContext) -> int:
                 log.error("%s: %s", d["name"], e)
             report.append({**entry, "status": status, "detail": detail})
             log.info("[%s] %s -> %s/%s: %s (%s)", status, d["name"], repo, path, kind, detail)
+
+    # Prepare a single migration PR per repository with its Azure YAML edits and base files.
+    migration_files: dict[str, dict[str, tuple[str, str]]] = {}
+    template_report = []
+    source_index = RepoIndex(context.all_rows)
+    selected_by_repo = {row["gh_repo"]: row for row in selected}
+    for repo, repo_row in selected_by_repo.items():
+        info = gh.repo(repo)
+        if info is None:
+            failures += 1
+            template_report.append({"gh_repo": repo, "path": "", "alias": "",
+                                    "status": "repo-missing", "detail": "GitHub repository not found"})
+            continue
+        try:
+            files, refs = prepare_repository_migration(
+                gh, repo, info["default_branch"], pipeline_yaml_paths.get(repo, {}),
+                source_index, cfg.gh_org, cfg.ado_github_service_connection_id,
+                repo_row.get("gh_teams", ""),
+            )
+        except (ApiError, RequestException, ValueError, KeyError) as exc:
+            failures += 1
+            template_report.append({"gh_repo": repo, "path": "", "alias": "",
+                                    "status": "failed", "detail": str(exc)[:300]})
+            log.error("Could not prepare migration files for %s: %s", repo, exc)
+            continue
+
+        for ref in refs:
+            template_report.append(ref)
+            if ref.get("status") in {
+                "unmapped", "missing-endpoint", "file-missing", "parse-error", "no-teams"
+            }:
+                failures += 1
+        if not files:
+            continue
+        migration_files[repo] = files
+        if args.dry_run:
+            for path, (content, _) in files.items():
+                safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{repo}_{path}")
+                if path in pipeline_yaml_paths.get(repo, {}):
+                    preview_root = output.ADO_PIPELINE_PREVIEWS
+                elif path.startswith(".github/workflows/"):
+                    preview_root = output.WORKFLOW_PREVIEWS
+                else:
+                    preview_root = output.GH_MIGRATION_PREVIEWS
+                preview_root.mkdir(parents=True, exist_ok=True)
+                preview = preview_root / f"step5_migration_{safe_name}"
+                preview.write_text(content, encoding="utf-8", newline="\n")
+                report.append({"ado_project": repo_row["ado_project"],
+                               "pipeline": "migration files", "gh_repo": repo, "path": path,
+                               "type": "migration", "status": "dry-run",
+                               "detail": f"would add to {migration_branch}; PR title: {migration_title}"})
+
+    write_report(output.ROOT / "progress" / "step5_template_refs.csv", template_report,
+                 ["gh_repo", "path", "alias", "status", "detail"])
+
+    if not args.dry_run:
+        for repo, files in migration_files.items():
+            base = gh.repo(repo)["default_branch"]
+            try:
+                ensure_branch(gh, repo, base, migration_branch)
+                statuses = {
+                    path: put_file(gh, repo, path, content, message, migration_branch)
+                    for path, (content, message) in files.items()
+                }
+                body = "\n".join([
+                    "Created by step 5 of the ADO -> GitHub migration.",
+                    "",
+                    "This PR adds the repository migration files and updates mapped Azure "
+                    "Pipelines repository resources.",
+                    "",
+                    "Files: " + ", ".join(f"`{path}`" for path in files),
+                    "",
+                    "Review the Azure repository mappings and the workflow/CODEOWNERS content "
+                    "before merging.",
+                ])
+                url = ensure_pull_request(gh, repo, base, body,
+                                          branch=migration_branch, title=migration_title)
+                for path, (_, message) in files.items():
+                    report.append({"ado_project": selected_by_repo[repo]["ado_project"],
+                                   "pipeline": "migration files", "gh_repo": repo, "path": path,
+                                   "type": "migration", "status": f"pull request ({statuses[path]})",
+                                   "detail": f"{message}; {url}"})
+            except (ApiError, RequestException, KeyError, ValueError) as exc:
+                failures += len(files)
+                log.error("Could not create migration PR for %s: %s", repo, exc)
+                for path in files:
+                    report.append({"ado_project": selected_by_repo[repo]["ado_project"],
+                                   "pipeline": "migration files", "gh_repo": repo, "path": path,
+                                   "type": "migration", "status": "failed",
+                                   "detail": str(exc)[:300]})
 
     # One pull request per repo with all its golden-path workflows
     for repo, files in pr_files.items():
@@ -443,5 +633,8 @@ def run(args, context: MigrationContext) -> int:
     write_report(output.step_report(5), report,
                  ["ado_project", "pipeline", "gh_repo", "path", "type", "status", "detail"])
     log.info("Done: %d pipelines, %d failed%s", len(report), failures,
-             f" (dry run, previews in {output.WORKFLOW_PREVIEWS})" if args.dry_run else "")
+             (f" (dry run; Azure Pipelines previews in {output.ADO_PIPELINE_PREVIEWS}, "
+              f"GitHub workflow previews in {output.WORKFLOW_PREVIEWS}, "
+              f"other migration files in {output.GH_MIGRATION_PREVIEWS})")
+             if args.dry_run else "")
     return 1 if failures else 0

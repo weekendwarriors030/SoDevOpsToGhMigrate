@@ -46,7 +46,7 @@ def parse_args() -> tuple[Namespace, ArgumentParser]:
     parser.add_argument("--all", action="store_true", help=f"every repo in {REPOS}")
     parser.add_argument("--dry-run", action="store_true", help="preview remote changes and write local reports")
     parser.add_argument("--trigger", action=argparse.BooleanOptionalAction, default=True,
-                        help="run the placeholder workflows once (step 5, default: enabled)")
+                        help="dispatch workflows once (step 5)")
     parser.add_argument("--no-open", action="store_true",
                         help="skip opening the secrets file in an editor at the secrets pause")
     parser.add_argument("--env-file", default=".env")
