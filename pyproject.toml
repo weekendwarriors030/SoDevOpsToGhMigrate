@@ -8,4 +8,6 @@ dependencies = [
     "ruamel.yaml>=0.18.17,<0.19",
     "requests>=2.34.2",
     "azure-devops>=7.1.0b4",
+    "fastapi[standard]>=0.115",
+    "uvicorn>=0.30",
 ]

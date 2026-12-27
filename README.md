@@ -6,6 +6,20 @@ A toolchain that migrates repos, variables and secrets from Azure DevOps to GitH
 
 Application code lives under `app/`. Azure DevOps and GitHub clients, configuration, repository helpers, and migration steps are in separate modules.
 
+## Status API
+
+Set `API_KEY` in `.env`, then run the API from the repository root:
+
+```sh
+uvicorn app.api:app --host 0.0.0.0 --port 8000
+```
+
+`GET /status` returns `{"status":"ok"}`. `GET /repo_status` returns the rows from
+`output/repo_status.csv` and accepts the configured key in the `X-API-Key` header or as
+the `api_key` query parameter. Add `format=csv` to download a CSV instead of the default
+JSON, for example `/repo_status?api_key=YOUR_KEY&format=csv`.
+FastAPI's Swagger, ReDoc, and OpenAPI routes are disabled.
+
 | Step | What it does |
 |---|---|
 | 1 | Runs `gh ado2gh inventory-report` and writes `output/ado/repos.csv`, `output/ado/pipelines.csv`, `output/ado/failed_pipelines_report.json`, and the GitHub team inventory (`output/ado/team_repos.csv`). |
