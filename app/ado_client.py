@@ -86,6 +86,24 @@ class AdoClient:
                 cached = self._cache.setdefault(key, environments)
         return deepcopy(cached)
 
+    def service_endpoint_name(self, project: str, endpoint_id: str) -> str:
+        """Return the cached display name of an Azure DevOps service endpoint."""
+        key = ("service-endpoint-name", project, endpoint_id.casefold())
+        with self._cache_lock:
+            cached = self._cache.get(key)
+        if cached is None:
+            endpoint = self._get(
+                f"{quote(project)}/_apis/serviceendpoint/endpoints/{quote(endpoint_id)}"
+            )
+            name = endpoint.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise ApiError(
+                    f"Service endpoint {endpoint_id} in project {project} has no name"
+                )
+            with self._cache_lock:
+                cached = self._cache.setdefault(key, name)
+        return str(cached)
+
     def pipeline_permissions(self, project: str, resource_type: str, resource_id: int,
                              api_version: str = f"{ADO_API}-preview.1") -> dict:
         key = ("pipeline-permissions", project, resource_type, int(resource_id), api_version)

@@ -121,17 +121,16 @@ def rewrite_template_repositories(document, project: str, resolver, github_org: 
         target_name = f"{github_org}/{row['gh_repo']}"
         resource["type"] = _styled_value(resource.get("type"), "github")
         resource["name"] = _styled_value(resource.get("name"), target_name)
-        if endpoint:
-            endpoint_value = _styled_value(resource.get("endpoint"), endpoint)
-            if "endpoint" in resource:
-                resource["endpoint"] = endpoint_value
-            elif hasattr(resource, "insert"):
-                # Keep the new field with the other repository settings. Appending it
-                # after `ref` can place it below a preserved blank line before `jobs`.
-                insert_at = list(resource).index("ref") if "ref" in resource else len(resource)
-                resource.insert(insert_at, "endpoint", endpoint_value)
-            else:
-                resource["endpoint"] = endpoint_value
+        endpoint_value = _styled_value(resource.get("endpoint"), endpoint)
+        if "endpoint" in resource:
+            resource["endpoint"] = endpoint_value
+        elif hasattr(resource, "insert"):
+            # Keep the new field with the other repository settings. Appending it
+            # after `ref` can place it below a preserved blank line before `jobs`.
+            insert_at = list(resource).index("ref") if "ref" in resource else len(resource)
+            resource.insert(insert_at, "endpoint", endpoint_value)
+        else:
+            resource["endpoint"] = endpoint_value
         ref = resource.get("ref")
         if isinstance(ref, str):
             normalized_ref = str(ref)

@@ -312,9 +312,9 @@ def migration_template(name: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def prepare_repository_migration(gh: GhClient, repo: str, base: str,
+def prepare_repository_migration(ado: AdoClient, gh: GhClient, repo: str, base: str,
                                 yaml_paths: dict[str, str], source_index: RepoIndex,
-                                gh_org: str, endpoint: str,
+                                gh_org: str, endpoint_id: str,
                                 teams: str) -> tuple[dict[str, tuple[str, str]], list[dict]]:
     """Prepare YAML, CODEOWNERS and validation workflow changes for one repo."""
     files: dict[str, tuple[str, str]] = {}
@@ -338,7 +338,11 @@ def prepare_repository_migration(gh: GhClient, repo: str, base: str,
             return source_index.for_name(source_project, source_repo)
 
         try:
-            transformed, changed, refs = transform_yaml(text, project, resolve, gh_org, endpoint)
+            endpoint_name = (ado.service_endpoint_name(project, endpoint_id)
+                             if endpoint_id else "")
+            transformed, changed, refs = transform_yaml(
+                text, project, resolve, gh_org, endpoint_name
+            )
         except YAMLError as exc:
             report.append({"gh_repo": repo, "path": path, "status": "parse-error",
                            "detail": str(exc).splitlines()[0] if str(exc) else "invalid YAML"})
@@ -523,8 +527,9 @@ def run(args, context: MigrationContext) -> int:
             continue
         try:
             files, refs = prepare_repository_migration(
-                gh, repo, info["default_branch"], pipeline_yaml_paths.get(repo, {}),
-                source_index, cfg.gh_org, cfg.ado_github_service_connection_id,
+                ado, gh, repo, info["default_branch"],
+                pipeline_yaml_paths.get(repo, {}), source_index, cfg.gh_org,
+                cfg.ado_github_service_connection_id,
                 repo_row.get("gh_teams", ""),
             )
         except (ApiError, RequestException, ValueError, KeyError) as exc:
