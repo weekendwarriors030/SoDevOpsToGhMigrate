@@ -66,7 +66,7 @@ from ..secret_files import is_split_entry, read_json_file
 
 # archetype -> file in GOLDEN_PATH_REPO/.github/workflows/
 # GOLDEN_PATHS = {"nuget": "nuget.yml", "dotnet-ci": "dotnet-ci.yml", "container": "container.yml"}
-GOLDEN_PATHS = []
+GOLDEN_PATHS = {}
 # A called workflow may only use the permissions the caller grants it, so the caller job has to
 # grant what the golden path's jobs request (nuget/container: packages: write, for publishing).
 GOLDEN_PERMISSIONS = {
@@ -408,7 +408,7 @@ def prepare_repository_migration(ado: AdoClient, gh: GhClient, repo: str, base: 
 
     codeowners_paths = {"CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS"}
     if not existing_paths.intersection(codeowners_paths):
-        owner_list = [part.strip() for part in (teams or "").split(";") if part.strip()]
+        owner_list = [part.strip() for part in (teams or "").split("|") if part.strip()]
         owners = " ".join(owner if owner.startswith("@") else f"@{gh_org}/{owner}"
                            for owner in owner_list)
         if owners:
@@ -734,10 +734,7 @@ def run(args, context: MigrationContext) -> int:
                                  f"{entry['pipeline']}", PR_BRANCH)
                         for path, content, entry in files]
             body = "\n".join([
-                "Created by step 5 of the ADO -> GitHub migration.",
-                "",
                 f"- Detected type: **{archetype}** ({reason})",
-                f"- Golden path: `{GOLDEN_PATHS[archetype]}` in `{templates_repo}@{templates_ref}`",
                 f"- Inputs: `{json.dumps(params)}`",
                 "- Workflows: " + ", ".join(f"`{p}`" for p, _, _ in files),
                 "",

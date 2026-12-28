@@ -30,7 +30,7 @@ def plan_grants(context: MigrationContext) -> list[dict]:
         if not target or target_counts[target.casefold()] > 1:
             raise ValueError(f"{source} needs a unique GitHub repo name in {REPOS}")
 
-        slugs = (value.strip().casefold() for value in repo["gh_teams"].split(";"))
+        slugs = (value.strip().casefold() for value in repo["gh_teams"].split("|"))
         for slug in dict.fromkeys(filter(None, slugs)):
             team = teams.get(slug)
             if team is None:
@@ -80,7 +80,7 @@ def run(args, context: MigrationContext) -> int:
             status = by_source.get(status_key(grant))
             if status is None:
                 continue
-            assigned = [slug for slug in status.get("teams_assigned", "").split(";") if slug]
+            assigned = [slug for slug in status.get("teams_assigned", "").split("|") if slug]
             if grant["team_slug"] not in assigned:
                 assigned.append(grant["team_slug"])
             status["teams_assigned"] = ";".join(assigned)

@@ -21,7 +21,7 @@ REPORT_FIELDS = ["ado_project", "ado_repo", "gh_repo", "setting", "status", "det
 
 def requested_owners(value: str, org: str) -> list[str]:
     owners = []
-    for item in (part.strip() for part in (value or "").split(";")):
+    for item in (part.strip() for part in (value or "").split("|")):
         if not item:
             continue
         if not item.startswith("@"):
