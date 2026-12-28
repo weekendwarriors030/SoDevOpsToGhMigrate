@@ -37,7 +37,7 @@ from ..migration_context import MigrationContext
 from ..naming import (DUPLICATE_GH_REPO_NOTE, github_repo_target, github_team_role,
                       gh_repo_name)
 from ..repositories import load_repos, save_repos
-from ..repo_status import key as status_key, load as load_status, save as save_status
+from ..repo_status import key as status_key, load as load_status, save as save_status, set_settings_target
 from ..secret_files import write_json_file
 
 
@@ -345,6 +345,7 @@ def run(args, context: MigrationContext) -> int:
                 inventory_errors.append("Last-push date missing from inventory report")
 
         teams_requested = repo_row.get("gh_teams", "")
+        set_settings_target(previous, target)
         status = {**previous,
                   "ado_project": repo_row["ado_project"],
                   "ado_repo": repo_row["ado_repo"],

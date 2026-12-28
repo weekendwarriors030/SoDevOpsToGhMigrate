@@ -14,10 +14,20 @@ FIELDS = [
     "ado_project", "ado_repo", "ado_repo_id", "ado_pipeline_count", "ado_pr_count",
     "ado_last_push_at", "ado_default_branch", "gh_default_branch", "gh_repo", "migrated",
     "teams_requested", "teams_assigned", "pipelines_rewired_count",
-    "codeowners_owners_requested", "codeowners", "protected", "autolink", "codeql",
+    "codeowners_owners_requested", "codeowners", "protected", "ruleset_id", "autolink", "codeql",
     "settings_updated_at", "settings_errors", "inventory_errors",
 ]
 BOOLEAN_FIELDS = {"migrated", "codeowners", "protected", "autolink", "codeql"}
+
+
+def set_settings_target(row: dict, target: str) -> None:
+    """Settings checkpoints belong to the GitHub destination on which they succeeded."""
+    if (row.get("gh_repo") or "").casefold() != target.casefold():
+        for field in ("codeowners", "protected", "autolink", "codeql"):
+            row[field] = "false"
+        for field in ("ruleset_id", "settings_updated_at", "settings_errors"):
+            row[field] = ""
+    row["gh_repo"] = target
 
 
 def key(row: dict) -> tuple[str, str]:

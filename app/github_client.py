@@ -54,13 +54,16 @@ class GhClient:
     def repo_exists(self, repo: str) -> bool:
         return repo.casefold() in self.repo_names()
 
+    def fetch_repository(self, repo: str) -> dict | None:
+        resp = self._call("GET", self._repo_path(repo))
+        return None if resp.status_code == 404 else _check(resp).json()
+
     def repo(self, repo: str, refresh: bool = False) -> dict | None:
         """Fetch full metadata for a repository present in the organization list."""
         if repo.casefold() not in self.repo_names(refresh=refresh):
             return None
         if refresh or repo not in self._repos:
-            resp = self._call("GET", self._repo_path(repo))
-            self._repos[repo] = None if resp.status_code == 404 else _check(resp).json()
+            self._repos[repo] = self.fetch_repository(repo)
         return self._repos[repo]
 
     def repo_id(self, repo: str) -> int | None:
@@ -252,9 +255,6 @@ class GhClient:
 
     def create_codeowners(self, repo: str, owners: list[str]) -> str:
         """Create a default CODEOWNERS file unless one already exists in a valid location."""
-        if not owners:
-            raise ValueError("No CODEOWNERS owners configured")
-        content = "* " + " ".join(owners) + "\n"
         if self.dry_run:
             return "dry-run"
         for path in (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"):
@@ -263,6 +263,9 @@ class GhClient:
                 return "exists"
             if existing.status_code != 404:
                 _check(existing)
+        if not owners:
+            raise ValueError("Set gh_teams in repos.csv or codeowners_owners_requested in repo_status.csv")
+        content = "* " + " ".join(owners) + "\n"
         body = {
             "message": "Add CODEOWNERS",
             "content": base64.b64encode(content.encode()).decode(),
@@ -270,38 +273,53 @@ class GhClient:
         resp = self._call("PUT", f"{self._repo_path(repo)}/contents/.github/CODEOWNERS",
                           json=body)
         if resp.status_code == 422 and "sha" in resp.text.casefold():
-            return "exists"
+            existing = self._call("GET", f"{self._repo_path(repo)}/contents/.github/CODEOWNERS")
+            if existing.ok:
+                return "exists"
         _check(resp)
         return "created"
 
-    def protect_branch(self, repo: str, branch: str) -> None:
-        """Apply the baseline PR and code-owner review policy to one exact branch."""
+    def ensure_default_branch_ruleset(self, repo: str) -> int:
+        """Create or update the repository ruleset managed by step 8."""
         if self.dry_run:
-            return
+            raise ValueError("Applying a ruleset requires a live run")
+        path = f"{self._repo_path(repo)}/rulesets"
         body = {
-            "required_status_checks": None,
-            "enforce_admins": True,
-            "required_pull_request_reviews": {
-                "dismiss_stale_reviews": True,
-                "require_code_owner_reviews": True,
-                "required_approving_review_count": 1,
-                # Common optional settings:
-                # "require_last_push_approval": True,
-                # "dismissal_restrictions": {"users": [], "teams": [], "apps": []},
-            },
-            "restrictions": None,
-            "allow_force_pushes": False,
-            "allow_deletions": False,
-            # Common optional branch protection settings:
-            # "required_status_checks": {"strict": True, "contexts": ["build / test"]},
-            # "required_linear_history": True,
-            # "required_conversation_resolution": True,
-            # "required_signatures": True,
-            # "block_creations": True,
-            # "restrictions": {"users": [], "teams": ["release-managers"], "apps": []},
+            "name": "ado2gh default branch",
+            "target": "branch",
+            "enforcement": "active",
+            "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+            "bypass_actors": [],
+            "rules": [
+                {"type": "deletion"},
+                {"type": "non_fast_forward"},
+                {"type": "pull_request", "parameters": {
+                    "required_approving_review_count": 1,
+                    "dismiss_stale_reviews_on_push": True,
+                    "require_code_owner_review": True,
+                    "require_last_push_approval": False,
+                    "required_review_thread_resolution": False,
+                }},
+            ],
         }
-        path = f"{self._repo_path(repo)}/branches/{quote(branch, safe='')}/protection"
-        _check(self._call("PUT", path, json=body))
+        page = 1
+        while True:
+            response = _check(self._call("GET", path, params={
+                "includes_parents": "false", "targets": "branch", "per_page": 100, "page": page,
+            }))
+            current = next((rule for rule in response.json() if rule["name"] == body["name"]), None)
+            if current:
+                response = self._call("PUT", f"{path}/{current['id']}", json=body)
+                break
+            if "next" not in response.links:
+                response = self._call("POST", path, json=body)
+                break
+            page += 1
+
+        ruleset = _check(response).json()
+        if not ruleset.get("id") or ruleset.get("enforcement") != "active":
+            raise ApiError(f"GitHub did not confirm an active default branch ruleset for {repo}")
+        return ruleset["id"]
 
     def create_ado_autolink(self, repo: str, ado_org: str) -> None:
         """Create numeric AB#123 links to the matching Azure Boards work item."""
@@ -312,7 +330,13 @@ class GhClient:
             "url_template": f"https://dev.azure.com/{quote(ado_org, safe='')}/_workitems/edit/<num>",
             "is_alphanumeric": False,
         }
-        _check(self._call("POST", f"{self._repo_path(repo)}/autolinks", json=body))
+        path = f"{self._repo_path(repo)}/autolinks"
+        response = self._call("POST", path, json=body)
+        if response.status_code == 422:
+            existing = _check(self._call("GET", path)).json()
+            if any(all(link.get(k) == v for k, v in body.items()) for link in existing):
+                return
+        _check(response)
 
     def enable_codeql_default_setup(self, repo: str) -> None:
         """Enable CodeQL's automatically configured code scanning setup."""

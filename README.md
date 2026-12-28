@@ -135,7 +135,7 @@ details and YAML path), and last successful build for each failure in the scanne
 | `gh_repo` | Base GitHub repo name. Defaults to the GitHub-safe ADO repo name and can be edited |
 | `gh_repo_override` | Exact GitHub destination recorded by the optional step 2 name override |
 | `gh_visibility` | `private` (default), `internal` or `public` |
-| `gh_teams` | GitHub team slugs to grant access to this repo, separated by semicolons. |
+| `gh_teams` | GitHub team slugs to grant access to this repo, separated by pipes. |
 | `pipelines` | Pipeline count from the inventory; also included in `repo_status.csv`. |
 | `notes` | `CHECK:` warnings, e.g. duplicate GitHub names, empty repos, or the repo already existing in GitHub |
 
@@ -289,26 +289,25 @@ python run_migration.py --steps 1
 
 This runs step 1 and refreshes `output/ado/team_repos.csv` with one row per GitHub team and its role.
 
-In `output/ado/repos.csv`, enter the team slugs for each repo in `gh_teams`. For example, `payments; platform-star` grants two teams access to that repo. Team names containing `STAR` (case-insensitive) get `admin`. Other teams get `push` for read and write access. Step 7 uses the current GitHub team names to assign roles and applies grants to the selected repos. Blank cells add no grants. Inventory preserves edits to `gh_teams` when rerun.
+In `output/ado/repos.csv`, enter the team slugs for each repo in `gh_teams`. For example, `payments|platform-star` grants two teams access to that repo. Team names containing `STAR` (case-insensitive) get `admin`. Other teams get `push` for read and write access. Step 7 uses the current GitHub team names to assign roles and applies grants to the selected repos. Blank cells add no grants. Inventory preserves edits to `gh_teams` when rerun.
 
 GitHub grants access directly to each team on each repo. The same team can appear on repo rows from different ADO projects. Manage any revocations separately in GitHub.
 
 ### Step 8: GitHub repository settings
 
-Step 8 applies settings only to repos whose `migrated` value is `true` in
-`output/repo_status.csv`. It does not GET existing branch protection, autolink, or CodeQL
-configuration. The CSV flags are the record of what this tool has applied; a successful setting
-is saved immediately so the step can resume after an interruption.
+Step 8 selects repos marked `migrated` in `output/repo_status.csv` and uses the GitHub
+destination resolved from the migration plan. It saves each successful setting for that
+destination so an interrupted run can resume.
 
-- Creates `.github/CODEOWNERS` for all files using `codeowners_owners_requested`. This column is
-  initialized from `gh_teams` and can be edited with semicolon-separated team slugs or `@handles`.
-  If the file already exists, it is left unchanged; check its owners manually if they differ from
-  the requested owners in the CSV.
-- Protects the ADO default branch: PR required, one approving review, code owner approval,
-  dismiss stale approvals, enforce the rule for admins, block force pushes and branch deletion.
-  The branch protection request also includes commented examples for other common options. It
-  sends a `PUT` baseline without reading prior rules, so any existing branch protection on that
-  branch is replaced by this configuration.
+- Uses an existing CODEOWNERS file or creates `.github/CODEOWNERS` using
+  `codeowners_owners_requested`. Enter team slugs or `@handles` separated by pipes.
+  A blank field uses the current `gh_teams` from `output/ado/repos.csv`.
+- Once CODEOWNERS is in place, creates or updates the repository ruleset named
+  `ado2gh default branch`. It follows the GitHub default branch, requires a pull request
+  with one approval and code owner review, dismisses stale approvals, and blocks force pushes
+  and deletions. The ruleset has no bypass actors. Step 8 records its GitHub `ruleset_id`
+  after GitHub confirms active enforcement. Repos with an older classic protection
+  checkpoint receive the ruleset on the next run.
 - Creates the numeric `AB#123` autolink to
   `https://dev.azure.com/{ado_org}/_workitems/edit/123`.
 - Enables CodeQL default setup. Private repositories need GitHub Code Security enabled.

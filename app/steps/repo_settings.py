@@ -13,7 +13,7 @@ from ..http import ApiError
 from ..logging_config import log
 from ..migration_context import MigrationContext
 from ..repo_status import (add_error, clear_error, key as status_key, load as load_status,
-                           save as save_status, truth)
+                           save as save_status, set_settings_target, truth)
 
 
 REPORT_FIELDS = ["ado_project", "ado_repo", "gh_repo", "setting", "status", "detail"]
@@ -21,7 +21,7 @@ REPORT_FIELDS = ["ado_project", "ado_repo", "gh_repo", "setting", "status", "det
 
 def requested_owners(value: str, org: str) -> list[str]:
     owners = []
-    for item in (part.strip() for part in (value or "").split("|")):
+    for item in (part.strip() for part in (value or "").replace(";", "|").split("|")):
         if not item:
             continue
         if not item.startswith("@"):
@@ -82,24 +82,40 @@ def run(args, context: MigrationContext) -> int:
             log.info("[%s] %s/%s %s%s", status, source["ado_project"], source["ado_repo"],
                      setting, f": {detail}" if detail else "")
 
-    for repo in context.selected:
-        status = by_source.get(status_key(repo))
+    for source in context.selected:
+        status = by_source.get(status_key(source))
         if status is None:
-            record(repo, "settings", "blocked", "repo is missing from repo_status.csv; rerun step 1")
+            record(source, "settings", "blocked", "repo is missing from repo_status.csv; rerun step 1")
             continue
 
-        source = {**repo, "gh_repo": status.get("gh_repo") or repo["gh_repo"]}
         if rewired is not None:
-            status["pipelines_rewired_count"] = str(rewired.get(status_key(repo), 0))
-
+            status["pipelines_rewired_count"] = str(rewired.get(status_key(source), 0))
         if not truth(status.get("migrated")):
             record(source, "settings", "skipped", "repo is not marked as migrated in repo_status.csv")
             continue
 
+        target = source["gh_repo"]
+        if not args.dry_run and status["gh_repo"].casefold() != target.casefold():
+            try:
+                if context.gh.fetch_repository(target) is None:
+                    raise ValueError(f"Migration destination {context.cfg.gh_org}/{target} is missing or inaccessible")
+            except (ApiError, RequestException, ValueError) as exc:
+                record(source, "settings", "blocked", str(exc))
+                continue
+        set_settings_target(status, target)
+        if not status.get("ruleset_id"):
+            status["protected"] = "false"  # Older checkpoints tracked classic branch protection.
+        owner_override = (status.get("codeowners_owners_requested") or "").strip()
+        owners = requested_owners(owner_override or source.get("gh_teams", ""), context.cfg.gh_org)
         if args.dry_run:
+            details = {
+                "codeowners": (f"check existing file, create with {' '.join(owners)}" if owners
+                               else "check for existing CODEOWNERS (no owners configured)"),
+                "protected": "apply active ruleset to the GitHub default branch",
+            }
             for field in ("codeowners", "protected", "autolink", "codeql"):
                 record(source, field, "already-applied" if truth(status.get(field)) else "dry-run",
-                       "" if truth(status.get(field)) else "would apply")
+                       "" if truth(status.get(field)) else details.get(field, "would apply"))
             continue
 
         # Create CODEOWNERS before enabling its required-review rule. The default owners come
@@ -107,7 +123,6 @@ def run(args, context: MigrationContext) -> int:
         if truth(status.get("codeowners")):
             record(source, "codeowners", "already-applied")
         else:
-            owners = requested_owners(status.get("codeowners_owners_requested", ""), context.cfg.gh_org)
             try:
                 result = context.gh.create_codeowners(source["gh_repo"], owners)
                 status["codeowners"] = "true"
@@ -127,24 +142,19 @@ def run(args, context: MigrationContext) -> int:
         if truth(status.get("protected")):
             record(source, "protected", "already-applied")
         elif not truth(status.get("codeowners")):
-            message = "CODEOWNERS was not created; add codeowners_owners_requested and rerun"
-            add_error(status, "protected", message)
-            save_status(status_rows)
-            record(source, "protected", "blocked", message)
-        elif not (status.get("gh_default_branch") or status.get("ado_default_branch")):
-            message = "default branch is blank in repo_status.csv"
+            message = "Resolve the CODEOWNERS failure above and rerun step 8"
             add_error(status, "protected", message)
             save_status(status_rows)
             record(source, "protected", "blocked", message)
         else:
-            branch = status.get("gh_default_branch") or status["ado_default_branch"]
             try:
-                context.gh.protect_branch(source["gh_repo"], branch)
+                ruleset_id = context.gh.ensure_default_branch_ruleset(target)
+                status["ruleset_id"] = str(ruleset_id)
                 status["protected"] = "true"
                 clear_error(status, "protected")
                 status["settings_updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 save_status(status_rows)
-                record(source, "protected", "applied", f"branch {branch}")
+                record(source, "protected", "applied", f"default branch ruleset {ruleset_id}")
             except (ApiError, RequestException, ValueError) as exc:
                 add_error(status, "protected", str(exc))
                 save_status(status_rows)
@@ -180,7 +190,8 @@ def run(args, context: MigrationContext) -> int:
                 save_status(status_rows)
                 record(source, "codeql", "failed", str(exc))
 
-    save_status(status_rows)
+    if not args.dry_run:
+        save_status(status_rows)
     write_report(output.step_report(8), report, REPORT_FIELDS)
     log.info("Done: %d settings, %d failed or blocked", len(report), failures)
     return 1 if failures else 0
