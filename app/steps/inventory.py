@@ -260,6 +260,7 @@ def run(args, context: MigrationContext) -> int:
                 "ado_project": project,
                 "ado_repo": repo_name,
                 "gh_repo": old.get("gh_repo") or gh_repo_name(repo_name),
+                "gh_repo_override": old.get("gh_repo_override", ""),
                 "gh_visibility": old.get("gh_visibility") or "private",
                 "gh_teams": old.get("gh_teams", ""),
                 "ado_repo_id": r["id"],

@@ -21,6 +21,8 @@ def gh_repo_name(ado_repo: str) -> str:
 
 def github_repo_target(row: dict, ado_org: str, org_prefix: bool, suffix: str) -> str:
     """Resolve a GitHub repo name, adding ADO org/project components when needed."""
+    if row.get("gh_repo_override"):
+        return row["gh_repo_override"]
     name = row["gh_repo"]
     if not name:
         return name

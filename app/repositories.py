@@ -7,7 +7,7 @@ import csv
 from pathlib import Path
 
 REPO_FIELDS = ["wave", "ado_project", "ado_repo", "gh_repo", "gh_visibility", "gh_teams", "ado_repo_id",
-               "ado_default_branch", "size_bytes", "pipelines", "notes"]
+               "ado_default_branch", "size_bytes", "pipelines", "notes", "gh_repo_override"]
 
 
 def load_repos(path: str | Path) -> list[dict]:

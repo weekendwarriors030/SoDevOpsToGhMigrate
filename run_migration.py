@@ -52,6 +52,8 @@ def parse_args() -> tuple[Namespace, ArgumentParser]:
     parser.add_argument("--env-file", default=".env")
     parser.add_argument("--repo-suffix", default="",
                         help="append this suffix to GitHub target repo names for this run")
+    parser.add_argument("--override-repo-names", action="store_true",
+                        help="run only step 2's post-migration repository name repair")
     parser.add_argument("--project", action="append", default=[],
                         help="scope inventory and selected repos to this ADO project (repeatable)")
     parser.add_argument("--allow-missing-secrets", action="store_true",

@@ -74,6 +74,20 @@ class GhClient:
         info = self.repo(repo)
         return info["id"] if info else None
 
+    def rename_repository(self, old_name: str, new_name: str) -> None:
+        """Rename an organization repository and keep the local lookup caches in sync."""
+        _check(self._call("PATCH", self._repo_path(old_name), json={"name": new_name}))
+        if self._repo_names is not None:
+            self._repo_names.discard(old_name.casefold())
+            self._repo_names.add(new_name.casefold())
+        old_key, new_key = old_name.casefold(), new_name.casefold()
+        repo_id = self._repo_ids.pop(old_key, None)
+        self._repo_ids[new_key] = repo_id
+        self._repos.pop(old_name, None)
+        self._repos.pop(old_key, None)
+        self._repos.pop(new_name, None)
+        self._repos.pop(new_key, None)
+
     def teams(self) -> list[dict]:
         teams, page = [], 1
         while True:

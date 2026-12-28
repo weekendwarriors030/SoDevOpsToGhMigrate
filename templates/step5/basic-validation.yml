@@ -1,0 +1,20 @@
+name: Basic PR validation
+
+on:
+  pull_request:
+    branches:
+      - @@BASE_BRANCH@@
+
+permissions:
+  contents: read
+
+jobs:
+  whitespace:
+    name: Check diff formatting
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check for whitespace errors
+        run: git diff --check "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}"

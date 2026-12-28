@@ -133,6 +133,7 @@ details and YAML path), and last successful build for each failure in the scanne
 | `wave` | Wave number or name you assign; empty means not planned yet |
 | `ado_repo` | Original Azure Repos name used for repo selection and source pipeline lookup |
 | `gh_repo` | Base GitHub repo name. Defaults to the GitHub-safe ADO repo name and can be edited |
+| `gh_repo_override` | Exact GitHub destination recorded by the optional step 2 name override |
 | `gh_visibility` | `private` (default), `internal` or `public` |
 | `gh_teams` | GitHub team slugs to grant access to this repo, separated by semicolons. |
 | `pipelines` | Pipeline count from the inventory; also included in `repo_status.csv`. |
@@ -161,6 +162,14 @@ is reused while the count matches, so renames and metadata changes can remain st
 ## Step details
 
 **Step 2 (GEI)** skips repos that already exist in GitHub, and empty ADO repos. Each repo's GEI log is saved in `output/logs/step2_<repo>.log`. Tokens are passed through the environment, never on the command line. You must be an org owner or have the migrator role.
+
+After migration, you can explicitly override repository names to lowercase with dots replaced
+by hyphens. This is not part of the normal migration run. Run
+`python run_migration.py --steps 2 --wave 1 --repair-repo-names` (or select repos with
+`--repo`, `--project`, or `--all`). Add `--dry-run` to preview changes. The repair writes
+`output/progress/step2_repo_name_repair.csv`; check for conflicts there before continuing
+other steps. Successful repairs are saved as exact destination overrides in
+`output/ado/repos.csv`, so later steps keep using the renamed repositories.
 
 Step 2 runs up to 10 repository migrations concurrently. The first starts immediately, and
 subsequent launches are spaced at least one second apart. As each worker finishes, it takes
