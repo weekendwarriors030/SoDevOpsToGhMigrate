@@ -22,48 +22,19 @@ jobs:
       - uses: actions/github-script@v9
         env:
           BASE_BRANCH: @@BASE_BRANCH@@
-        with:
-          script: |
-            let pullRequest = context.payload.pull_request;
-            if (!pullRequest && context.payload.issue?.pull_request) {
-              pullRequest = (await github.rest.pulls.get({
-                ...context.repo,
-                pull_number: context.payload.issue.number,
-              })).data;
-            }
-            if (!pullRequest) {
-              core.notice('This comment is not attached to a pull request.');
-              return;
-            }
-            if (pullRequest.base.ref !== process.env.BASE_BRANCH) {
-              core.notice(`Skipping PR targeting ${pullRequest.base.ref}.`);
-              return;
-            }
+        run: |
+          PR_BODY=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.body // ""')
 
-            const pull_number = pullRequest.number;
-            const [issueComments, reviewComments, reviews] = await Promise.all([
-              github.paginate(github.rest.issues.listComments, {
-                ...context.repo, issue_number: pull_number,
-              }),
-              github.paginate(github.rest.pulls.listReviewComments, {
-                ...context.repo, pull_number,
-              }),
-              github.paginate(github.rest.pulls.listReviews, {
-                ...context.repo, pull_number,
-              }),
-            ]);
-            const text = [
-              pullRequest.title,
-              pullRequest.body,
-              ...issueComments.map(comment => comment.body),
-              ...reviewComments.map(comment => comment.body),
-              ...reviews.map(review => review.body),
-            ].filter(Boolean).join('\n');
-            const hasWorkItemReference = /\bAB#\d+\b/i.test(text)
-              || /https:\/\/dev\.azure\.com\/[^/\s?#]+\/(?:[^/\s?#]+\/)?_boards\/board\/t\/[^/\s?#]+\/Epics\?workitem=[^&#\s]+/i.test(text);
-            if (!hasWorkItemReference) {
-              core.setFailed(
-                'Add an Azure Boards work item reference to the PR title, description, or a comment '
-                + '(for example AB#123 or a dev.azure.com Epics work item link).'
-              );
-            }
+          COMMENTS=$(gh api --paginate \
+            "repos/$REPO/issues/$PR_NUMBER/comments" \
+            --jq '.[].body')
+
+          CONTENT="$PR_BODY
+          $COMMENTS"
+
+          if [[ "$CONTENT" =~ https://dev\.azure\.com/[^[:space:]]+/_workitems/edit/[0-9]+ ]]; then
+            echo "Azure Boards work item link found."
+          else
+            echo "::error::No Azure Boards work item link found in PR description or comments."
+            exit 1
+          fi
