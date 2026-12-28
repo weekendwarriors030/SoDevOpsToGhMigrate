@@ -65,7 +65,8 @@ from ..repo_status import key as status_key, load as load_status, save as save_s
 from ..secret_files import is_split_entry, read_json_file
 
 # archetype -> file in GOLDEN_PATH_REPO/.github/workflows/
-GOLDEN_PATHS = {"nuget": "nuget.yml", "dotnet-ci": "dotnet-ci.yml", "container": "container.yml"}
+# GOLDEN_PATHS = {"nuget": "nuget.yml", "dotnet-ci": "dotnet-ci.yml", "container": "container.yml"}
+GOLDEN_PATHS = []
 # A called workflow may only use the permissions the caller grants it, so the caller job has to
 # grant what the golden path's jobs request (nuget/container: packages: write, for publishing).
 GOLDEN_PERMISSIONS = {
@@ -399,6 +400,12 @@ def prepare_repository_migration(ado: AdoClient, gh: GhClient, repo: str, base: 
         files[".github/workflows/basic-validation.yml"] = (
             content, "Add basic GitHub Actions PR validation")
 
+    work_item_workflow = ".github/workflows/pr-work-item-reference.yml"
+    if work_item_workflow not in existing_paths:
+        content = migration_template("pr-work-item-reference.yml").replace(
+            "@@BASE_BRANCH@@", json.dumps(default_branch or base))
+        files[work_item_workflow] = (content, "Require an Azure Boards reference on pull requests")
+
     codeowners_paths = {"CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS"}
     if not existing_paths.intersection(codeowners_paths):
         owner_list = [part.strip() for part in (teams or "").split(";") if part.strip()]
@@ -433,7 +440,7 @@ def run(args, context: MigrationContext) -> int:
     pr_files: dict[str, list[tuple[str, str, dict]]] = {}  # repo -> [(path, content, entry)]
     pipeline_yaml_paths: dict[str, dict[str, str]] = {}
     stamp = datetime.now(timezone.utc)
-    migration_branch = f"gh-migration-20261226T092413Z" #-{stamp.strftime('%Y%m%dT%H%M%SZ')}"
+    migration_branch = f"gh-migration" #-{stamp.strftime('%Y%m%dT%H%M%SZ')}"
     migration_title = f"[{stamp.strftime('%Y-%m-%d %H:%M UTC')}] GitHub migration preparation"
 
     requested_default_branch = getattr(args, "rewrite_default_branch", None)
@@ -692,8 +699,6 @@ def run(args, context: MigrationContext) -> int:
                     for path, (content, message) in files.items()
                 }
                 body = "\n".join([
-                    "Created by step 5 of the ADO -> GitHub migration.",
-                    "",
                     "This PR adds the repository migration files and updates mapped Azure "
                     "Pipelines repository resources.",
                     "",

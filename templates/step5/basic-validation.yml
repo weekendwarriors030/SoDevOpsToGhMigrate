@@ -11,7 +11,7 @@ permissions:
 jobs:
   whitespace:
     name: Check diff formatting
-    runs-on: ubuntu-latest
+    runs-on: -
     steps:
       - uses: actions/checkout@v4
         with:

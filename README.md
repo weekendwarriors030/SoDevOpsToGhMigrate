@@ -209,6 +209,10 @@ It also works like this:
 
 Step 5 also proposes a root `CODEOWNERS` file using the repo's `gh_teams` and a basic PR validation workflow, when those files do not already exist. These files and the YAML updates go into one PR per repo on a date-stamped `gh-migration-*` branch. Run step 5 with `--dry-run` first to inspect the proposed YAML and the source mapping report. Placeholder workflows for ADO pipelines without a golden path are currently disabled. Golden-path workflows continue to use their separate PR flow.
 
+Step 5 also adds `pr-work-item-reference.yml` from `templates/step5` when it is missing. It
+requires an `AB#<number>` reference or an Azure Boards Epic work item URL in the PR title,
+description, conversation comments, or review comments.
+
 To rename each selected GitHub repository's default branch and update common branch filters and
 `ref` values in its `.github/workflows/*.yml` and `*.yaml` files and ADO pipeline YAML paths, pass
 `--rewrite-default-branch main` with `--steps 5`. This is optional; without the flag, Step 5
