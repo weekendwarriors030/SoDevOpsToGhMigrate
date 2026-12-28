@@ -209,6 +209,14 @@ It also works like this:
 
 Step 5 also proposes a root `CODEOWNERS` file using the repo's `gh_teams` and a basic PR validation workflow, when those files do not already exist. These files and the YAML updates go into one PR per repo on a date-stamped `gh-migration-*` branch. Run step 5 with `--dry-run` first to inspect the proposed YAML and the source mapping report. Placeholder workflows for ADO pipelines without a golden path are currently disabled. Golden-path workflows continue to use their separate PR flow.
 
+To rename each selected GitHub repository's default branch and update common branch filters and
+`ref` values in its `.github/workflows/*.yml` and `*.yaml` files and ADO pipeline YAML paths, pass
+`--rewrite-default-branch main` with `--steps 5`. This is optional; without the flag, Step 5
+leaves repository default branches and those references as they are. Add `--dry-run` to preview
+the branch change and file rewrites without changing the GitHub branch.
+When `repo_status.csv` already records the requested ADO default branch, Step 5 skips the
+GitHub default-branch lookup and uses that branch directly.
+
 **Step 6 (Azure Pipelines)** lists build definitions once per selected ADO project.
 Before listing definitions or calling `gh ado2gh rewire-pipeline`, step 6 checks each GitHub
 target against the repository snapshot CSV produced by earlier steps. Missing targets are reported

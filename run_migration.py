@@ -60,6 +60,9 @@ def parse_args() -> tuple[Namespace, ArgumentParser]:
                         help="skip the step 4 pause and any unfilled secrets")
     parser.add_argument("--direct", action="store_true",
                         help="commit golden-path workflows to the default branch without a pull request")
+    parser.add_argument("--rewrite-default-branch", metavar="BRANCH",
+                        help="in step 5, set each selected GitHub repo's default branch and "
+                             "common workflow/pipeline YAML branch refs to BRANCH")
     parser.add_argument("--branch", help="branch override when creating or cloning Azure Pipelines")
     parser.add_argument("--yaml-path", help="YAML path override when creating or cloning YAML pipelines")
     args = parser.parse_args()

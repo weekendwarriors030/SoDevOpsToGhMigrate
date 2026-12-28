@@ -11,7 +11,7 @@ import requests
 from nacl import encoding, public
 
 from .github_repos import OrganizationRepos
-from .http import _check, _request
+from .http import ApiError, _check, _request
 from .naming import slugify
 
 
@@ -87,6 +87,34 @@ class GhClient:
         self._repos.pop(old_key, None)
         self._repos.pop(new_name, None)
         self._repos.pop(new_key, None)
+
+    def rename_default_branch(self, repo: str, current: str, new_name: str) -> None:
+        """Rename the default branch, or select the target if it already exists."""
+        if current == new_name:
+            return
+        rp = self._repo_path(repo)
+        target = self._call("GET", f"{rp}/git/ref/heads/{quote(new_name, safe='')}")
+        if target.status_code == 404:
+            _check(self._call(
+                "POST", f"{rp}/branches/{quote(current, safe='')}/rename",
+                json={"new_name": new_name},
+            ))
+            for _ in range(30):
+                target = self._call("GET", f"{rp}/git/ref/heads/{quote(new_name, safe='')}")
+                if target.ok:
+                    break
+                if target.status_code != 404:
+                    _check(target)
+                time.sleep(1)
+            else:
+                raise ApiError(f"Branch rename accepted, but {repo}/{new_name} is not available yet")
+            _check(self._call("PATCH", rp, json={"default_branch": new_name}))
+        else:
+            _check(target)
+            _check(self._call("PATCH", rp, json={"default_branch": new_name}))
+        for cached_name in list(self._repos):
+            if cached_name.casefold() == repo.casefold():
+                self._repos.pop(cached_name, None)
 
     def teams(self) -> list[dict]:
         teams, page = [], 1

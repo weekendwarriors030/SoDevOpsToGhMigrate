@@ -74,6 +74,63 @@ def _styled_value(old, new: str):
     return new
 
 
+BRANCH_KEYS = {"branch", "branch-ignore", "branches", "branches-ignore",
+               "defaultbranch", "default_branch", "ref"}
+TRIGGER_KEYS = {"pr", "trigger"}
+BRANCH_VALUES = {"master", "main", "refs/heads/master", "refs/heads/main"}
+
+
+def rewrite_branch_references(document, default_branch: str) -> bool:
+    """Rewrite common branch selectors and refs in a workflow or pipeline YAML document."""
+    changed = False
+
+    def visit(value, branch_context: bool = False, ref_context: bool = False) -> None:
+        nonlocal changed
+        if isinstance(value, dict):
+            for key, child in list(value.items()):
+                key_name = str(key).casefold()
+                child_branch_context = (
+                    key_name in BRANCH_KEYS
+                    or (branch_context and key_name in {"include", "exclude"})
+                    or (key_name in TRIGGER_KEYS and not isinstance(child, dict))
+                )
+                child_ref_context = key_name == "ref"
+                if isinstance(child, str) and (child_branch_context or child_ref_context):
+                    if child.casefold() in BRANCH_VALUES:
+                        new_value = (f"refs/heads/{default_branch}"
+                                     if child_ref_context else default_branch)
+                        if child != new_value:
+                            value[key] = _styled_value(child, new_value)
+                            changed = True
+                        continue
+                visit(child, child_branch_context, child_ref_context)
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                if isinstance(child, str) and (branch_context or ref_context):
+                    if child.casefold() in BRANCH_VALUES:
+                        new_value = (f"refs/heads/{default_branch}"
+                                     if ref_context else default_branch)
+                        if child != new_value:
+                            value[index] = _styled_value(child, new_value)
+                            changed = True
+                        continue
+                visit(child, branch_context, ref_context)
+
+    visit(document)
+    return changed
+
+
+def rewrite_branch_references_yaml(text: str, default_branch: str) -> tuple[str, bool]:
+    """Rewrite branch references in one common workflow or pipeline YAML file."""
+    parser = yaml_parser()
+    document = parser.load(text)
+    if document is None or not rewrite_branch_references(document, default_branch):
+        return text, False
+    output = StringIO()
+    parser.dump(document, output)
+    return output.getvalue(), True
+
+
 def rewrite_template_repositories(document, project: str, resolver, github_org: str,
                                   endpoint: str) -> tuple[bool, list[dict]]:
     """Rewrite mapped ADO git template resources to their GitHub repositories.
@@ -131,11 +188,6 @@ def rewrite_template_repositories(document, project: str, resolver, github_org: 
             resource.insert(insert_at, "endpoint", endpoint_value)
         else:
             resource["endpoint"] = endpoint_value
-        ref = resource.get("ref")
-        if isinstance(ref, str):
-            normalized_ref = str(ref)
-            if normalized_ref in {"master", "refs/heads/master"}:
-                resource["ref"] = _styled_value(ref, "refs/heads/main")
         changed = True
         if record is not None:
             record.update(status="mapped", github_name=target_name,
@@ -150,7 +202,7 @@ def dump_yaml(document) -> str:
 
 
 def transform_yaml(text: str, project: str, resolver, github_org: str,
-                   endpoint: str) -> tuple[str, bool, list[dict]]:
+                   endpoint: str, default_branch: str | None = None) -> tuple[str, bool, list[dict]]:
     parser = yaml_parser()
     document = parser.load(text)
     if document is None:
@@ -158,4 +210,6 @@ def transform_yaml(text: str, project: str, resolver, github_org: str,
     changed, report = rewrite_template_repositories(
         document, project, resolver, github_org, endpoint
     )
+    if default_branch:
+        changed = rewrite_branch_references(document, default_branch) or changed
     return (dump_yaml(document) if changed else text), changed, report

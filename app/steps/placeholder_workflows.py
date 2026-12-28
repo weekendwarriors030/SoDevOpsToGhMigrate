@@ -34,6 +34,7 @@ the migration PR keeps each file at its existing repository path so ADO continue
 Usage:
     python run_migration.py --steps 5 --wave 1 --dry-run
     python run_migration.py --steps 5 --wave 1
+    python run_migration.py --steps 5 --wave 1 --rewrite-default-branch main
     python run_migration.py --steps 5 --wave 1 --direct     # no pull request
 """
 
@@ -58,8 +59,9 @@ from ..http import ApiError, _check
 from ..logging_config import log
 from ..migration_context import MigrationContext
 from ..naming import gh_name, slugify
-from ..pipeline_yaml import transform_yaml
+from ..pipeline_yaml import rewrite_branch_references_yaml, transform_yaml
 from ..repo_index import RepoIndex
+from ..repo_status import key as status_key, load as load_status, save as save_status
 from ..secret_files import is_split_entry, read_json_file
 
 # archetype -> file in GOLDEN_PATH_REPO/.github/workflows/
@@ -315,12 +317,13 @@ def migration_template(name: str) -> str:
 def prepare_repository_migration(ado: AdoClient, gh: GhClient, repo: str, base: str,
                                 yaml_paths: dict[str, str], source_index: RepoIndex,
                                 gh_org: str, endpoint_id: str,
-                                teams: str) -> tuple[dict[str, tuple[str, str]], list[dict]]:
+                                teams: str, default_branch: str | None = None,
+                                assume_repo_exists: bool = False
+                                ) -> tuple[dict[str, tuple[str, str]], list[dict]]:
     """Prepare YAML, CODEOWNERS and validation workflow changes for one repo."""
     files: dict[str, tuple[str, str]] = {}
     report = []
-    repo_info = gh.repo(repo)
-    if repo_info is None:
+    if not assume_repo_exists and gh.repo(repo) is None:
         return files, [{"gh_repo": repo, "path": "", "status": "repo-missing",
                         "detail": "GitHub repository not found"}]
 
@@ -341,7 +344,7 @@ def prepare_repository_migration(ado: AdoClient, gh: GhClient, repo: str, base: 
             endpoint_name = (ado.service_endpoint_name(project, endpoint_id)
                              if endpoint_id else "")
             transformed, changed, refs = transform_yaml(
-                text, project, resolve, gh_org, endpoint_name
+                text, project, resolve, gh_org, endpoint_name, default_branch
             )
         except YAMLError as exc:
             report.append({"gh_repo": repo, "path": path, "status": "parse-error",
@@ -366,8 +369,33 @@ def prepare_repository_migration(ado: AdoClient, gh: GhClient, repo: str, base: 
     existing_paths = {item.get("path") for item in _check(tree).json().get("tree", [])
                       if item.get("type") == "blob"}
 
+    if default_branch:
+        workflow_paths = sorted(
+            path for path in existing_paths
+            if path.startswith(".github/workflows/")
+            and path.lower().endswith((".yml", ".yaml"))
+        )
+        for path in workflow_paths:
+            response = gh._call("GET", f"{gh._repo_path(repo)}/contents/{quote(path)}",
+                                params={"ref": base})
+            if response.status_code == 404:
+                continue
+            content = base64.b64decode(_check(response).json().get("content", "")).decode(
+                "utf-8", "replace")
+            if path in files:
+                content = files[path][0]
+            try:
+                rewritten, changed = rewrite_branch_references_yaml(content, default_branch)
+            except YAMLError as exc:
+                report.append({"gh_repo": repo, "path": path, "status": "parse-error",
+                               "detail": str(exc).splitlines()[0] if str(exc) else "invalid YAML"})
+                continue
+            if changed:
+                files[path] = (rewritten, "Update workflow branch references")
+
     if ".github/workflows/basic-validation.yml" not in existing_paths:
-        content = migration_template("basic-validation.yml").replace("@@BASE_BRANCH@@", base)
+        content = migration_template("basic-validation.yml").replace(
+            "@@BASE_BRANCH@@", default_branch or base)
         files[".github/workflows/basic-validation.yml"] = (
             content, "Add basic GitHub Actions PR validation")
 
@@ -408,6 +436,74 @@ def run(args, context: MigrationContext) -> int:
     migration_branch = f"gh-migration-20261226T092413Z" #-{stamp.strftime('%Y%m%dT%H%M%SZ')}"
     migration_title = f"[{stamp.strftime('%Y-%m-%d %H:%M UTC')}] GitHub migration preparation"
 
+    requested_default_branch = getattr(args, "rewrite_default_branch", None)
+    default_branches: dict[str, tuple[str, str]] = {}
+    branch_failures: dict[str, str] = {}
+    status_rows = load_status() if requested_default_branch else []
+    status_by_source = {status_key(row): row for row in status_rows}
+    status_changed = False
+    if requested_default_branch:
+        requested_default_branch = requested_default_branch.strip()
+        if not requested_default_branch:
+            raise SystemExit("--rewrite-default-branch requires a branch name")
+        source_by_repo = {row["gh_repo"]: row for row in selected}
+        for repo in dict.fromkeys(row["gh_repo"] for row in selected):
+            source_row = source_by_repo[repo]
+            status_entry = status_by_source.get(status_key(source_row), {})
+            ado_branch = (status_entry.get("ado_default_branch") or "").strip()
+            ado_branch = ado_branch.removeprefix("refs/heads/")
+            if ado_branch == requested_default_branch:
+                default_branches[repo] = (requested_default_branch, requested_default_branch)
+                report.append({"gh_repo": repo, "pipeline": "default branch", "type": "branch",
+                               "status": "unchanged",
+                               "detail": "ADO inventory already matches; skipped GitHub branch check"})
+                if (not args.dry_run and status_entry
+                        and status_entry.get("gh_default_branch") != requested_default_branch):
+                    status_entry["gh_default_branch"] = requested_default_branch
+                    status_changed = True
+                continue
+            info = gh.repo(repo)
+            if info is None:
+                continue
+            current = info["default_branch"]
+            if args.dry_run:
+                default_branches[repo] = (current, requested_default_branch)
+                report.append({"gh_repo": repo, "pipeline": "default branch", "type": "branch",
+                               "status": "dry-run",
+                               "detail": f"would set default branch {current} -> "
+                                         f"{requested_default_branch}"})
+                continue
+            try:
+                gh.rename_default_branch(repo, current, requested_default_branch)
+                default_branches[repo] = (requested_default_branch, requested_default_branch)
+                branch_status = "unchanged" if current == requested_default_branch else "updated"
+                report.append({"gh_repo": repo, "pipeline": "default branch", "type": "branch",
+                               "status": branch_status,
+                               "detail": f"default branch: {current} -> {requested_default_branch}"})
+                if status_row := status_by_source.get(status_key(source_row)):
+                    if status_row.get("gh_default_branch") != requested_default_branch:
+                        status_row["gh_default_branch"] = requested_default_branch
+                        status_changed = True
+                log.info("[%s] %s default branch %s -> %s", branch_status, repo, current,
+                         requested_default_branch)
+            except (ApiError, RequestException) as exc:
+                branch_failures[repo] = str(exc)
+                failures += 1
+                report.append({"gh_repo": repo, "pipeline": "default branch", "type": "branch",
+                               "status": "failed", "detail": str(exc)[:300]})
+                log.error("Could not set %s default branch to %s: %s",
+                          repo, requested_default_branch, exc)
+        if status_changed:
+            save_status(status_rows)
+
+    def repo_default_branch(repo: str) -> str:
+        if repo in default_branches:
+            return default_branches[repo][1]
+        info = gh.repo(repo)
+        if info is None:
+            raise ApiError(f"GitHub repository {repo} not found")
+        return info["default_branch"]
+
     for project in sorted({r["ado_project"] for r in selected}):
         log.info("Project: %s", project)
         groups = {g["id"]: g for g in ado.variable_groups(project)}
@@ -433,13 +529,22 @@ def run(args, context: MigrationContext) -> int:
             planned_paths.add((repo, path))
             entry = {"ado_project": project, "pipeline": d["name"], "gh_repo": repo, "path": path}
 
-            info = gh.repo(repo)
-            if info is None:
-                report.append({**entry, "type": "", "status": "skipped",
-                               "detail": "GitHub repo not found"})
-                log.warning("[skipped] %s: GitHub repo %s not found", d["name"], repo)
+            if repo in branch_failures:
+                report.append({**entry, "type": "branch", "status": "failed",
+                               "detail": branch_failures[repo]})
                 continue
-            base = info["default_branch"]
+            if repo in default_branches:
+                source_base, target_base = default_branches[repo]
+            else:
+                info = gh.repo(repo)
+                if info is None:
+                    report.append({**entry, "type": "", "status": "skipped",
+                                   "detail": "GitHub repo not found"})
+                    log.warning("[skipped] %s: GitHub repo %s not found", d["name"], repo)
+                    continue
+                source_base, target_base = default_branches.get(
+                    repo, (info["default_branch"], info["default_branch"]))
+            base = source_base
             existing = existing_workflow(gh, repo, base, d["name"])
             if existing:
                 status = "exists"
@@ -484,7 +589,7 @@ def run(args, context: MigrationContext) -> int:
 
             uses = (f"{cfg.gh_org}/{templates_repo}/.github/workflows/"
                     f"{golden[archetype]}@{templates_ref}")
-            content = render_golden(project, d, archetype, params, uses, base, environment,
+            content = render_golden(project, d, archetype, params, uses, target_base, environment,
                                     used, variables, secrets)
             kind = "golden path"
             entry["type"] = kind
@@ -519,18 +624,27 @@ def run(args, context: MigrationContext) -> int:
     source_index = RepoIndex(context.all_rows)
     selected_by_repo = {row["gh_repo"]: row for row in selected}
     for repo, repo_row in selected_by_repo.items():
-        info = gh.repo(repo)
-        if info is None:
-            failures += 1
-            template_report.append({"gh_repo": repo, "path": "", "alias": "",
-                                    "status": "repo-missing", "detail": "GitHub repository not found"})
+        if repo in branch_failures:
             continue
+        if repo in default_branches:
+            source_base = default_branches[repo][0]
+        else:
+            info = gh.repo(repo)
+            if info is None:
+                failures += 1
+                template_report.append({"gh_repo": repo, "path": "", "alias": "",
+                                        "status": "repo-missing", "detail": "GitHub repository not found"})
+                continue
+            source_base = default_branches.get(
+                repo, (info["default_branch"], info["default_branch"]))[0]
         try:
             files, refs = prepare_repository_migration(
-                ado, gh, repo, info["default_branch"],
+                ado, gh, repo, source_base,
                 pipeline_yaml_paths.get(repo, {}), source_index, cfg.gh_org,
                 cfg.ado_github_service_connection_id,
                 repo_row.get("gh_teams", ""),
+                default_branch=requested_default_branch,
+                assume_repo_exists=(repo in default_branches),
             )
         except (ApiError, RequestException, ValueError, KeyError) as exc:
             failures += 1
@@ -570,8 +684,8 @@ def run(args, context: MigrationContext) -> int:
 
     if not args.dry_run:
         for repo, files in migration_files.items():
-            base = gh.repo(repo)["default_branch"]
             try:
+                base = repo_default_branch(repo)
                 ensure_branch(gh, repo, base, migration_branch)
                 statuses = {
                     path: put_file(gh, repo, path, content, message, migration_branch)
@@ -606,9 +720,9 @@ def run(args, context: MigrationContext) -> int:
 
     # One pull request per repo with all its golden-path workflows
     for repo, files in pr_files.items():
-        base = gh.repo(repo)["default_branch"]
         archetype, params, reason = detected[repo]
         try:
+            base = repo_default_branch(repo)
             ensure_branch(gh, repo, base)
             statuses = [put_file(gh, repo, path, content,
                                  f"Add golden-path workflow ({archetype}) for ADO pipeline "
