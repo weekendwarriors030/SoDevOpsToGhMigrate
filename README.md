@@ -34,7 +34,7 @@ FastAPI's Swagger, ReDoc, and OpenAPI routes are disabled.
 ## Quick start
 
 ```powershell
-python run_migration.py --wave 1               # all steps (1-8) for wave 1
+python run_migration.py --wave 1               # all steps (1-9) for wave 1
 python run_migration.py --wave 1 --steps 3-5   # only steps 3, 4 and 5
 python run_migration.py --wave 1 --steps 2,4,7 # selected steps
 python run_migration.py --wave 1 --dry-run     # preview remote changes, including step 8 settings
@@ -205,7 +205,7 @@ It also works like this:
 - Existing values are overwritten, and missing ones are created.
 - Groups referenced only inside YAML (`- group: x`) aren't detected as linked; add them to `mapping.json`.
 
-**Step 5 (migration PRs and golden-path workflows)** scans the YAML paths configured by ADO pipelines. It reports repository resources and proposes mapped `git` template resources as GitHub resources, preserving YAML comments with a round-trip parser. The source mapping comes from `output/ado/repos.csv`; unrecognized references and files that cannot be parsed are recorded in `output/progress/step5_template_refs.csv`.
+**Step 5 (migration PRs and golden-path workflows)** scans every `.yml` and `.yaml` file in each selected GitHub repo, including pipeline paths configured by ADO. It reports repository resources and rewrites mapped `git` repository resources as GitHub resources, whether or not a resource is used by a template include. It patches changed scalar values and added endpoint lines in place, preserving the surrounding YAML text and formatting. The source mapping comes from `output/ado/repos.csv`; unrecognized references and files that cannot be parsed are recorded in `output/progress/step5_template_refs.csv`.
 
 Step 5 also proposes a root `CODEOWNERS` file using the repo's `gh_teams` and a basic PR validation workflow, when those files do not already exist. These files and the YAML updates go into one PR per repo on a date-stamped `gh-migration-*` branch. Run step 5 with `--dry-run` first to inspect the proposed YAML and the source mapping report. Placeholder workflows for ADO pipelines without a golden path are currently disabled. Golden-path workflows continue to use their separate PR flow.
 
@@ -213,8 +213,9 @@ Step 5 also adds `pr-work-item-reference.yml` from `templates/step5` when it is 
 requires an `AB#<number>` reference or an Azure Boards Epic work item URL in the PR title,
 description, conversation comments, or review comments.
 
-To rename each selected GitHub repository's default branch and update common branch filters and
-`ref` values in its `.github/workflows/*.yml` and `*.yaml` files and ADO pipeline YAML paths, pass
+To rename each selected GitHub repository's default branch and update common branch filters,
+`ref` values, and `refs/heads/master` or `refs/heads/main` references in YAML `condition` expressions
+in its `.github/workflows/*.yml` and `*.yaml` files and ADO pipeline YAML paths, pass
 `--rewrite-default-branch main` with `--steps 5`. This is optional; without the flag, Step 5
 leaves repository default branches and those references as they are. Add `--dry-run` to preview
 the branch change and file rewrites without changing the GitHub branch.
@@ -229,7 +230,7 @@ as skipped. The report includes the GitHub repository ID from that snapshot.
 | Setting | Existing pipeline in the source project | Action |
 |---|---|---|
 | `OVERWRITE_PIPELINE=true` (default) | Azure Repos pipeline | Rewire each matching source definition by ID with `gh ado2gh rewire-pipeline`. |
-| `true` | Only pipelines already connected to the target GitHub repo | Rewire those definitions by ID using the configured service connection. |
+| `true` | Pipeline already connected to the target GitHub repo | Reuse the definition if its service connection matches. Rewire it if the connection differs. |
 | `false` | Azure Repos pipeline | Create a new clone of each source definition on every invocation and copy its variable-group and environment grants. |
 | Either | No pipeline eligible for the selected action | Create one fresh YAML pipeline for the GitHub repo. |
 
@@ -237,7 +238,20 @@ Rewiring keeps the pipeline ID and existing YAML path. Clones use the source bra
 path unless you pass `--branch` or `--yaml-path`. Fresh pipelines use `ADO_PIPELINE_BRANCH`
 (default `master`) and `ADO_PIPELINE_YAML_PATH` (default `azure-pipelines.yml`), with the same
 CLI overrides. Fresh creation can queue a first build. Step 6 writes definition IDs and YAML
-paths to `output/progress/step6_report.csv`.
+paths to `output/progress/step6_report.csv`. Its `pr_trigger` column gives one status for
+the repository. It shows `enabled` when all YAML pipelines have PR triggers, `pending`
+when work remains, `failed` when an operation failed, and `not-applicable` for classic
+pipelines.
+
+In overwrite mode, step 6 processes up to four definitions concurrently across the selected
+repositories in a project.
+After each successful connection it saves the ID in `pipelines_connected_ids` in
+`output/repo_status.csv`. It then checks the PR trigger on YAML pipelines and saves
+confirmed IDs in `pr_trigger_ensured_ids`. Classic pipelines show `not-applicable` in the
+report. Rerun the same step after an interruption or a trigger failure. Step 6 checks the
+project listing for new definitions and changes, reuses completed work for the configured
+destination and service connection, and retries pending operations. A dry run previews
+pending changes and leaves the checkpoints intact.
 
 To preview one repo directly, supply its source name and its final GitHub target name.
 Use `--overwrite` to test rewiring or `--no-overwrite` to test cloning. Omit `--ado-repo`
@@ -297,7 +311,8 @@ GitHub grants access directly to each team on each repo. The same team can appea
 
 Step 8 selects repos marked `migrated` in `output/repo_status.csv` and uses the GitHub
 destination resolved from the migration plan. It saves each successful setting for that
-destination so an interrupted run can resume.
+destination so an interrupted run can resume. The GitHub token needs repository
+administration access and Actions write permission to disable workflows.
 
 - Uses an existing CODEOWNERS file or creates `.github/CODEOWNERS` using
   `codeowners_owners_requested`. Enter team slugs or `@handles` separated by pipes.
@@ -305,12 +320,21 @@ destination so an interrupted run can resume.
 - Once CODEOWNERS is in place, creates or updates the repository ruleset named
   `ado2gh default branch`. It follows the GitHub default branch, requires a pull request
   with one approval and code owner review, dismisses stale approvals, and blocks force pushes
-  and deletions. The ruleset has no bypass actors. Step 8 records its GitHub `ruleset_id`
+  and deletions. It also requires all review conversations to be resolved. The ruleset has no
+  bypass actors. Step 8 records its GitHub `ruleset_id`
   after GitHub confirms active enforcement. Repos with an older classic protection
   checkpoint receive the ruleset on the next run.
 - Creates the numeric `AB#123` autolink to
   `https://dev.azure.com/{ado_org}/_workitems/edit/123`.
-- Enables CodeQL default setup. Private repositories need GitHub Code Security enabled.
+- Skips CodeQL default setup because the API call currently returns 403.
+- Disables Dependabot security update pull requests for each selected repository.
+  The `dynamic/dependabot/dependabot-updates` workflow is generated by GitHub and cannot
+  be disabled through the Actions workflow API. Dependabot version updates are controlled
+  by `.github/dependabot.yml`; deleting that file disables version updates.
+- Enables GitHub auto-merge for pull requests in each selected repository.
+- Disables active GitHub Actions workflows named `Quality Gate` and `Format Check`.
+  The managed default-branch ruleset requires pull requests and review approval, but no
+  CI status checks, so failed or absent pipeline checks do not block merges under this ruleset.
 
 Review `output/progress/step8_report.csv` and the `settings_errors` column for failures. Edit
 `codeowners_owners_requested` if needed, then rerun step 8; successful settings are skipped.
@@ -318,7 +342,24 @@ With `--dry-run`, the step previews pending settings without changing GitHub or 
 
 The status file also has `teams_requested` and `teams_assigned` (successful team grants), a count
 of successfully rewired pipelines, `settings_updated_at`, and separate inventory and settings
-error details. The main settings flags are `codeowners`, `protected`, `autolink`, and `codeql`.
+error details. The main settings flags are `codeowners`, `protected`, `autolink`,
+`dependabot_security_updates_disabled`, `allow_auto_merge`, `ruleset_checks_disabled`,
+`ruleset_conversation_resolution_required`, `quality_gate_disabled`, and `format_check_disabled`. The legacy
+`codeql` status field remains in the CSV, but step 8 no longer attempts to enable CodeQL.
+
+### Step 9: Sync ADO changes to GitHub
+
+Step 9 fetches the ADO `master` or `main` branch and pushes its commits to the GitHub
+repository's default branch. It uses `ADO_USERNAME` and `ADO_PASSWORD` for ADO HTTPS
+authentication and `GH_TOKEN` for GitHub HTTPS authentication. For Azure DevOps, use a PAT
+as `ADO_PASSWORD` if account-password authentication is not enabled for your organization.
+The step caches fetched Git objects under `output/git_sync/` so later runs fetch only new
+objects. It never force-pushes and records each result in `output/progress/step9_report.csv`.
+
+Run a preview first with `--steps 9 --wave 1 --dry-run`, then apply with
+`--steps 9 --wave 1`. The report identifies the source and destination branches. GitHub
+default-branch rules that require pull requests will reject direct pushes. Run this step
+before enabling those rules, or update the branch through a pull request.
 
 ## Not migrated
 Cutover (disabling pipelines, locking source repos) is deliberately left out.

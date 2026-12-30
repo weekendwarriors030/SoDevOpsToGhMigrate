@@ -14,16 +14,28 @@ FIELDS = [
     "ado_project", "ado_repo", "ado_repo_id", "ado_pipeline_count", "ado_pr_count",
     "ado_last_push_at", "ado_default_branch", "gh_default_branch", "gh_repo", "migrated",
     "teams_requested", "teams_assigned", "pipelines_rewired_count",
+    "pipeline_target", "pipeline_service_connection_id", "pipelines_connected_ids", "pr_trigger_ensured_ids",
     "codeowners_owners_requested", "codeowners", "protected", "ruleset_id", "autolink", "codeql",
+    "dependabot_security_updates_disabled",
+    "gh_migration_pr", "needs_sync",
+    "allow_auto_merge",
+    "ruleset_checks_disabled", "ruleset_conversation_resolution_required",
+    "quality_gate_disabled", "format_check_disabled",
     "settings_updated_at", "settings_errors", "inventory_errors",
 ]
-BOOLEAN_FIELDS = {"migrated", "codeowners", "protected", "autolink", "codeql"}
+BOOLEAN_FIELDS = {"migrated", "codeowners", "protected", "autolink", "codeql",
+                  "dependabot_security_updates_disabled", "needs_sync", "allow_auto_merge",
+                  "ruleset_checks_disabled", "ruleset_conversation_resolution_required",
+                  "quality_gate_disabled", "format_check_disabled"}
 
 
 def set_settings_target(row: dict, target: str) -> None:
     """Settings checkpoints belong to the GitHub destination on which they succeeded."""
     if (row.get("gh_repo") or "").casefold() != target.casefold():
-        for field in ("codeowners", "protected", "autolink", "codeql"):
+        for field in ("codeowners", "protected", "autolink", "codeql",
+                      "dependabot_security_updates_disabled", "allow_auto_merge",
+                      "ruleset_checks_disabled", "ruleset_conversation_resolution_required",
+                      "quality_gate_disabled", "format_check_disabled"):
             row[field] = "false"
         for field in ("ruleset_id", "settings_updated_at", "settings_errors"):
             row[field] = ""

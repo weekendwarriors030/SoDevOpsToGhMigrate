@@ -24,6 +24,7 @@ import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from threading import Lock
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -43,6 +44,66 @@ from ..repo_status import key as status_key, load as load_status, save as save_s
 API_VERSION = "7.1"
 PERMISSIONS_API_VERSION = "7.1-preview.1"
 PERMISSION_READ_WORKERS = 5
+PIPELINE_WORKERS = 4
+
+
+class PipelineCheckpoint:
+    """Store completed operations by definition ID in the repository's status row."""
+
+    def __init__(self, rows: dict, cfg: Config, project: str, repo: dict, lock: Lock):
+        source = {"ado_project": project, "ado_repo": repo["ado_repo"]}
+        self.rows = rows
+        self.row = rows.setdefault(status_key(source), {
+            **source, "ado_repo_id": repo.get("ado_repo_id", ""), "gh_repo": repo["gh_repo"],
+        })
+        self.target = f"{github_web_base(cfg.gh_api_url)}/{cfg.gh_org}/{repo['gh_repo']}".casefold()
+        self.connection = cfg.ado_github_service_connection_id.casefold()
+        same_target = (self.row.get("pipeline_target") == self.target
+                       and self.row.get("pipeline_service_connection_id") == self.connection)
+        self.connected = self._ids("pipelines_connected_ids") if same_target else set()
+        self.triggers = self._ids("pr_trigger_ensured_ids") if same_target else set()
+        legacy = (not self.row.get("pipeline_target")
+                  and self.row["gh_repo"].casefold() == repo["gh_repo"].casefold())
+        self.rewired_count = int(self.row.get("pipelines_rewired_count") or 0) if same_target or legacy else 0
+        self.lock = lock
+
+    def _ids(self, field: str) -> set[str]:
+        return set(filter(None, (self.row.get(field) or "").split(";")))
+
+    def _save(self) -> None:
+        self.row.update(pipeline_target=self.target, pipeline_service_connection_id=self.connection,
+                        pipelines_connected_ids=";".join(sorted(self.connected, key=int)),
+                        pr_trigger_ensured_ids=";".join(sorted(self.triggers, key=int)),
+                        pipelines_rewired_count=str(self.rewired_count))
+        save_status(list(self.rows.values()))
+
+    def record_connection(self, pipeline_id: str, status: str) -> None:
+        with self.lock:
+            if status == "already-connected" and pipeline_id in self.connected:
+                return
+            if status == "rewired" and pipeline_id not in self.connected:
+                self.rewired_count += 1
+            if status != "already-connected":
+                self.triggers.discard(pipeline_id)
+            self.connected.add(pipeline_id)
+            self._save()
+
+    def forget_connection(self, pipeline_id: str) -> None:
+        with self.lock:
+            if pipeline_id in self.connected:
+                self.connected.remove(pipeline_id)
+                self.triggers.discard(pipeline_id)
+                self._save()
+
+    def record_trigger(self, pipeline_id: str, enabled: bool) -> None:
+        with self.lock:
+            if (pipeline_id in self.triggers) == enabled:
+                return
+            if enabled:
+                self.triggers.add(pipeline_id)
+            else:
+                self.triggers.discard(pipeline_id)
+            self._save()
 
 
 def matching_pipelines(definitions: list[dict], project: str, row: dict,
@@ -269,6 +330,11 @@ def command_error(result: subprocess.CompletedProcess) -> str:
             or f"Command exited with code {result.returncode}")
 
 
+def has_pr_trigger(triggers: list) -> bool:
+    return any(str(item.get("triggerType", "")).casefold() in {"64", "pullrequest"}
+               for item in triggers if isinstance(item, dict))
+
+
 def ensure_yaml_pr_trigger(ado: AdoClient, project: str, pipeline_id: int) -> dict:
     """Add a YAML-sourced pull request trigger to a GitHub-backed definition if missing."""
     definition = ado.build_definition(project, pipeline_id)
@@ -278,8 +344,7 @@ def ensure_yaml_pr_trigger(ado: AdoClient, project: str, pipeline_id: int) -> di
     triggers = definition.get("triggers") or []
     if not isinstance(triggers, list):
         raise ApiError(f"Pipeline {pipeline_id} has an invalid triggers value")
-    if any(str(trigger.get("triggerType", "")).casefold() == "pullrequest"
-           for trigger in triggers if isinstance(trigger, dict)):
+    if has_pr_trigger(triggers):
         return {"status": "already-enabled", "pipeline_id": pipeline_id}
 
     trigger = {
@@ -293,8 +358,7 @@ def ensure_yaml_pr_trigger(ado: AdoClient, project: str, pipeline_id: int) -> di
     updated["triggers"] = [*triggers, trigger]
     saved = ado.update_build_definition(project, pipeline_id, updated)
     saved_triggers = saved.get("triggers") or []
-    if not any(str(item.get("triggerType", "")).casefold() == "pullrequest"
-               for item in saved_triggers if isinstance(item, dict)):
+    if not has_pr_trigger(saved_triggers):
         raise ApiError(f"Pipeline {pipeline_id} update did not retain its pullRequest trigger")
     return {"status": "updated", "pipeline_id": pipeline_id,
             "revision": saved.get("revision")}
@@ -330,6 +394,81 @@ def rewire_pipeline(cfg: Config, project: str, gh_repo: str, definition: dict, *
         if "skipping pipeline rewiring" in line.casefold():
             return {**fields, "status": "failed", "detail": line.strip()}
     return {**fields, "status": "rewired", "detail": ""}
+
+
+def overwrite_pipeline(cfg: Config, ado: AdoClient, project: str, gh_repo: str,
+                       summary: dict | None, checkpoint: PipelineCheckpoint, *,
+                       branch: str | None, yaml_path: str | None, dry_run: bool) -> dict:
+    if summary is None:
+        result = create_pipeline(cfg, project, gh_repo, branch=branch, yaml_path=yaml_path,
+                                 dry_run=dry_run)
+    else:
+        pipeline_id = str(summary["id"])
+        definition = summary
+        try:
+            listed_repo = summary.get("repository") or {}
+            missing_service = (str(listed_repo.get("type")).casefold() in {"github", "githubenterprise"}
+                               and not (listed_repo.get("properties") or {}).get("connectedServiceId")
+                               and pipeline_id not in checkpoint.connected)
+            if not definition.get("process") or missing_service:
+                definition = ado.build_definition(project, int(pipeline_id))
+            repo = definition.get("repository") or {}
+            service = (repo.get("properties") or {}).get("connectedServiceId")
+            target = github_repo_key(repo.get("url") or repo.get("name", ""), cfg.gh_org)
+            already_connected = (
+                str(repo.get("type")).casefold() in {"github", "githubenterprise"}
+                and target == f"{cfg.gh_org}/{gh_repo}".casefold()
+                and (str(service).casefold() == checkpoint.connection
+                     or (not service and pipeline_id in checkpoint.connected))
+            )
+            if already_connected:
+                result = {"pipeline_name": definition["name"], "pipeline_id": pipeline_id,
+                          "yaml_file": pipeline_yaml_file(definition),
+                          "status": "already-connected", "detail": ""}
+            else:
+                if not dry_run:
+                    checkpoint.forget_connection(pipeline_id)
+                result = rewire_pipeline(cfg, project, gh_repo, definition, dry_run=dry_run)
+        except (ApiError, RequestException, KeyError, ValueError) as exc:
+            return {"pipeline_name": summary["name"], "pipeline_id": pipeline_id,
+                    "yaml_file": pipeline_yaml_file(summary), "status": "failed",
+                    "pr_trigger": "pending", "detail": str(exc)}
+
+    result["pr_trigger"] = "pending"
+    if result["status"] == "failed":
+        return result
+
+    pipeline_id = result["pipeline_id"]
+    if not dry_run:
+        checkpoint.record_connection(pipeline_id, result["status"])
+    if result["yaml_file"] == "classic":
+        result["pr_trigger"] = "not-applicable"
+        if not dry_run:
+            checkpoint.record_trigger(pipeline_id, False)
+        return result
+
+    if result["status"] == "already-connected":
+        triggers = definition.get("triggers")
+        if ((isinstance(triggers, list) and has_pr_trigger(triggers))
+                or ("triggers" not in definition and pipeline_id in checkpoint.triggers)):
+            result["pr_trigger"] = "already-enabled"
+            if not dry_run:
+                checkpoint.record_trigger(pipeline_id, True)
+            return result
+    if dry_run:
+        result["pr_trigger"] = "dry-run"
+        return result
+
+    checkpoint.record_trigger(pipeline_id, False)
+    try:
+        trigger = ensure_yaml_pr_trigger(ado, project, int(pipeline_id))
+    except (ApiError, RequestException, KeyError, ValueError) as exc:
+        result.update(status="failed", pr_trigger="failed",
+                      detail=f"Could not ensure PR trigger for #{pipeline_id}: {exc}")
+    else:
+        result["pr_trigger"] = trigger["status"]
+        checkpoint.record_trigger(pipeline_id, True)
+    return result
 
 
 def copy_environment_permissions(ado: AdoClient, project: str,
@@ -436,6 +575,82 @@ def copy_clone_permissions(ado: AdoClient, project: str, by_group: dict[int, lis
                 record_error(clone_id, message)
 
 
+def summarize_pipelines(row: dict, results: list[dict]) -> None:
+    for result in results:
+        logger = log.error if result["status"] == "failed" else log.info
+        logger("[%s] %s/%s %s %s", result["status"], row["ado_project"], row["gh_repo"],
+               result["pipeline_name"], result["detail"])
+    for key in ("pipeline_name", "pipeline_id", "yaml_file"):
+        row[key] = ";".join(result[key] for result in results)
+    row["status"] = "failed" if any(r["status"] == "failed" for r in results) else results[0]["status"]
+    row["detail"] = "; ".join(r["detail"] for r in results if r["detail"])
+
+
+def pr_trigger_status(results: list[dict], dry_run: bool) -> str:
+    statuses = {result["pr_trigger"] for result in results}
+    if "failed" in statuses:
+        return "failed"
+    if "pending" in statuses:
+        return "pending"
+    if "dry-run" in statuses:
+        return "dry-run"
+    if statuses == {"not-applicable"}:
+        return "not-applicable"
+    if statuses.issubset({"updated", "already-enabled", "not-applicable"}):
+        return "enabled"
+    return "dry-run" if dry_run else "pending"
+
+
+def overwrite_pipelines(cfg: Config, ado: AdoClient, project: str, repos: list[dict],
+                        definitions: list[dict], *, branch: str | None, yaml_path: str | None,
+                        dry_run: bool) -> list[dict]:
+    status_by_repo = {status_key(row): row for row in load_status()}
+    status_lock = Lock()
+    report = []
+    pending = {}
+
+    def finish(row, matches, checkpoint, futures):
+        results = [future.result() for future in futures]
+        summarize_pipelines(row, results)
+        row["pr_trigger"] = pr_trigger_status(results, dry_run)
+        row["pipelines_rewired_count"] = checkpoint.rewired_count
+        # A later plan row may select the same destination. Let it reuse the definition.
+        for summary, result in zip(matches, results, strict=True):
+            if dry_run or result["pr_trigger"] == "pending":
+                continue
+            if summary is None:
+                summary = {"id": int(result["pipeline_id"]), "name": result["pipeline_name"],
+                           "process": {"yamlFilename": result["yaml_file"]}}
+                definitions.append(summary)
+            summary["repository"] = {
+                "type": "GitHub", "name": f"{cfg.gh_org}/{row['gh_repo']}",
+                "properties": {"connectedServiceId": cfg.ado_github_service_connection_id},
+            }
+
+    executor = ThreadPoolExecutor(max_workers=PIPELINE_WORKERS)
+    try:
+        for repo in repos:
+            target = repo["gh_repo"].casefold()
+            if target in pending:
+                finish(*pending.pop(target))
+            sources, targets = matching_pipelines(definitions, project, repo, cfg.gh_org)
+            matches = sources + targets or [None]
+            with status_lock:
+                checkpoint = PipelineCheckpoint(status_by_repo, cfg, project, repo, status_lock)
+            row = {"ado_project": project, "ado_repo": repo["ado_repo"], "gh_repo": repo["gh_repo"],
+                   "gh_repo_id": repo.get("gh_repo_id", "")}
+            report.append(row)
+            futures = [executor.submit(overwrite_pipeline, cfg, ado, project, repo["gh_repo"],
+                                       summary, checkpoint, branch=branch, yaml_path=yaml_path,
+                                       dry_run=dry_run) for summary in matches]
+            pending[target] = (row, matches, checkpoint, futures)
+        for job in pending.values():
+            finish(*job)
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+    return report
+
+
 def create_pipelines(cfg: Config, ado: AdoClient, project: str, repos: list[dict], *,
                      overwrite: bool | None = None, branch: str | None = None,
                      yaml_path: str | None = None, dry_run: bool = False,
@@ -488,6 +703,9 @@ def create_pipelines(cfg: Config, ado: AdoClient, project: str, repos: list[dict
                        "pipelines_rewired_count": 0, "status": "failed", "detail": detail}
                       for repo in eligible_repos)
         return report
+    if overwrite:
+        return report + overwrite_pipelines(cfg, ado, project, eligible_repos, definitions,
+                                            branch=branch, yaml_path=yaml_path, dry_run=dry_run)
     permissions = None
     by_group: dict[int, list[int]] = {}
     by_source: dict[int, list[int]] = {}
@@ -496,64 +714,44 @@ def create_pipelines(cfg: Config, ado: AdoClient, project: str, repos: list[dict
         gh_repo = repo["gh_repo"]
         row = {"ado_project": project, "ado_repo": repo["ado_repo"], "gh_repo": gh_repo,
                "gh_repo_id": repo.get("gh_repo_id", "")}
-        sources, targets = matching_pipelines(definitions, project, repo, cfg.gh_org)
-        matches = (sources or targets) if overwrite else sources
+        sources, _ = matching_pipelines(definitions, project, repo, cfg.gh_org)
         results = []
-        target_repository = {"type": "GitHub", "name": f"{cfg.gh_org}/{gh_repo}"}
-        if not matches:
+        if not sources:
             result = create_pipeline(cfg, project, gh_repo, branch=branch,
                                      yaml_path=yaml_path, dry_run=dry_run)
             results.append(result)
-            if overwrite and result["status"] == "created":
-                definitions.append({"id": int(result["pipeline_id"]), "name": result["pipeline_name"],
-                                    "process": {"type": 2, "yamlFilename": result["yaml_file"]},
-                                    "repository": target_repository})
-        for summary in matches:
+        for summary in sources:
             definition = summary
             source_id = int(summary["id"])
             try:
-                if not definition.get("process") or (not overwrite and "revision" not in definition):
+                if not definition.get("process") or "revision" not in definition:
                     definition = ado.build_definition(project, source_id)
-                if overwrite:
-                    result = rewire_pipeline(cfg, project, gh_repo, definition, dry_run=dry_run)
-                    if result["status"] == "rewired":
-                        # The rewire extension does not register the YAML PR trigger.
-                        # Uncomment after deciding to enable PR validation for rewired pipelines.
-                        # ensure_yaml_pr_trigger(ado, project, source_id)
-                        summary["repository"] = target_repository
-                else:
-                    if permissions is None:
-                        permissions = project_variable_group_permissions(ado, project)
-                    groups = clone_groups_for_source(ado, project, definition, source_id, permissions)
-                    clone_branch = (branch or definition["repository"].get("defaultBranch")
-                                    or repo.get("ado_default_branch")
-                                    or os.getenv("ADO_PIPELINE_BRANCH", "").strip() or "master")
-                    result = clone_pipeline(cfg, ado, project, gh_repo, definition,
-                                            branch=clone_branch.removeprefix("refs/heads/"),
-                                            yaml_path=yaml_path, dry_run=dry_run)
-                    if dry_run and groups:
-                        result["detail"] += "; copy variable-group grants: " + ", ".join(
-                            group["name"] for group in groups)
-                    if result["status"] == "created":
-                        clone_id = int(result["pipeline_id"])
-                        clone_reports[clone_id] = row
-                        by_source.setdefault(source_id, []).append(clone_id)
-                        for group in groups:
-                            by_group.setdefault(group["id"], []).append(clone_id)
+                if permissions is None:
+                    permissions = project_variable_group_permissions(ado, project)
+                groups = clone_groups_for_source(ado, project, definition, source_id, permissions)
+                clone_branch = (branch or definition["repository"].get("defaultBranch")
+                                or repo.get("ado_default_branch")
+                                or os.getenv("ADO_PIPELINE_BRANCH", "").strip() or "master")
+                result = clone_pipeline(cfg, ado, project, gh_repo, definition,
+                                        branch=clone_branch.removeprefix("refs/heads/"),
+                                        yaml_path=yaml_path, dry_run=dry_run)
+                if dry_run and groups:
+                    result["detail"] += "; copy variable-group grants: " + ", ".join(
+                        group["name"] for group in groups)
+                if result["status"] == "created":
+                    clone_id = int(result["pipeline_id"])
+                    clone_reports[clone_id] = row
+                    by_source.setdefault(source_id, []).append(clone_id)
+                    for group in groups:
+                        by_group.setdefault(group["id"], []).append(clone_id)
             except (ApiError, RequestException, KeyError, ValueError) as exc:
-                result = {"pipeline_name": definition["name"], "pipeline_id": str(source_id) if overwrite else "",
+                result = {"pipeline_name": definition["name"], "pipeline_id": "",
                           "yaml_file": pipeline_yaml_file(definition), "status": "failed", "detail": str(exc)}
             results.append(result)
 
-        for result in results:
-            logger = log.error if result["status"] == "failed" else log.info
-            logger("[%s] %s/%s %s %s", result["status"], project, gh_repo,
-                   result["pipeline_name"], result["detail"])
-        for key in ("pipeline_name", "pipeline_id", "yaml_file"):
-            row[key] = ";".join(result[key] for result in results)
-        row["status"] = "failed" if any(r["status"] == "failed" for r in results) else results[0]["status"]
-        row["pipelines_rewired_count"] = sum(result["status"] == "rewired" for result in results)
-        row["detail"] = "; ".join(r["detail"] for r in results if r["detail"])
+        summarize_pipelines(row, results)
+        row["pr_trigger"] = ""
+        row["pipelines_rewired_count"] = 0
         report.append(row)
 
     if clone_reports:
@@ -571,18 +769,9 @@ def run(args, context: MigrationContext) -> int:
         report.extend(create_pipelines(context.cfg, context.ado, project, repos, branch=args.branch,
                                        yaml_path=args.yaml_path, dry_run=args.dry_run,
                                        github=getattr(context, "gh", None)))
-    if not args.dry_run:
-        status_rows = load_status()
-        by_source = {status_key(row): row for row in status_rows}
-        for item in report:
-            status = by_source.get(status_key(item))
-            if status is not None:
-                status["pipelines_rewired_count"] = str(item.get("pipelines_rewired_count", 0))
-        if status_rows:
-            save_status(status_rows)
     write_report(step_report(6), report,
                  ["ado_project", "ado_repo", "gh_repo", "gh_repo_id", "pipeline_name", "pipeline_id",
-                  "yaml_file", "pipelines_rewired_count", "status", "detail"])
+                  "yaml_file", "pipelines_rewired_count", "pr_trigger", "status", "detail"])
     failures = sum(item["status"] == "failed" for item in report)
     log.info("Done: %d repos, %d failed%s", len(report), failures, " (dry run)" if args.dry_run else "")
     return 1 if failures else 0

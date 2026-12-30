@@ -140,6 +140,22 @@ class GhClient:
                 return heads
             page += 1
 
+    def migration_pull_request(self, repo: str, branch: str = "gh-migration") -> dict | None:
+        """Return the newest PR whose head matches the requested branch."""
+        response = _check(self._call(
+            "GET",
+            f"{self._repo_path(repo)}/pulls",
+            params={
+                "state": "all",
+                "head": f"{self.org}:{branch}",
+                "sort": "created",
+                "direction": "desc",
+                "per_page": 1,
+            },
+        ))
+        pulls = response.json()
+        return pulls[0] if pulls else None
+
     def compare(self, repo: str, base: str, head: str) -> str:
         """'identical' / 'ahead' / 'behind' / 'diverged', or 'missing' if base isn't in GitHub."""
         resp = self._call("GET", f"{self._repo_path(repo)}/compare/{base}...{head}")
@@ -226,6 +242,42 @@ class GhClient:
             self._workflows[repo] = resp.json().get("workflows", []) if resp.ok else []
         return self._workflows[repo]
 
+    def disable_named_workflows(self, repo: str, names: dict[str, str]) -> dict[str, str]:
+        """Disable active workflows whose display name or file stem matches a requested name."""
+        workflows = []
+        page = 1
+        while True:
+            response = _check(self._call(
+                "GET", f"{self._repo_path(repo)}/actions/workflows",
+                params={"per_page": 100, "page": page},
+            ))
+            workflows.extend(response.json().get("workflows", []))
+            if "next" not in response.links:
+                break
+            page += 1
+
+        results = {}
+        for setting, expected_name in names.items():
+            expected = slugify(expected_name)
+            matching = [
+                workflow for workflow in workflows
+                if slugify(workflow.get("name", "")) == expected
+                or slugify(os.path.splitext(os.path.basename(workflow.get("path", "")))[0]) == expected
+            ]
+            if not matching:
+                results[setting] = "not-found"
+                continue
+
+            results[setting] = "already-disabled"
+            for workflow in matching:
+                if workflow.get("state") == "active":
+                    _check(self._call(
+                        "PUT",
+                        f"{self._repo_path(repo)}/actions/workflows/{workflow['id']}/disable",
+                    ))
+                    results[setting] = "disabled"
+        return results
+
     def has_workflow(self, repo: str, pipeline: str, refresh: bool = False) -> bool:
         """True if the repo has a workflow named like the pipeline (workflow name or file name)."""
         slug = slugify(pipeline)
@@ -298,7 +350,7 @@ class GhClient:
                     "dismiss_stale_reviews_on_push": True,
                     "require_code_owner_review": True,
                     "require_last_push_approval": False,
-                    "required_review_thread_resolution": False,
+                    "required_review_thread_resolution": True,
                 }},
             ],
         }
@@ -340,9 +392,20 @@ class GhClient:
 
     def enable_codeql_default_setup(self, repo: str) -> None:
         """Enable CodeQL's automatically configured code scanning setup."""
-        if self.dry_run:
+        if 0 and self.dry_run:
             return
         _check(self._call("PATCH", f"{self._repo_path(repo)}/code-scanning/default-setup",
                           json={"state": "configured"}))
 
+    def disable_dependabot_security_updates(self, repo: str) -> None:
+        """Disable Dependabot's automatic security update pull requests."""
+        _check(self._call("DELETE", f"{self._repo_path(repo)}/automated-security-fixes"))
+
+    def enable_auto_merge(self, repo: str) -> None:
+        """Allow pull requests in a repository to be auto-merged."""
+        response = _check(self._call(
+            "PATCH", self._repo_path(repo), json={"allow_auto_merge": True}
+        ))
+        if response.json().get("allow_auto_merge") is not True:
+            raise ApiError(f"GitHub did not enable auto-merge for {repo}")
 

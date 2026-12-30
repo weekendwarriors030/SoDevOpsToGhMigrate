@@ -88,8 +88,9 @@ def run(args, context: MigrationContext) -> int:
             record(source, "settings", "blocked", "repo is missing from repo_status.csv; rerun step 1")
             continue
 
-        if rewired is not None:
-            status["pipelines_rewired_count"] = str(rewired.get(status_key(source), 0))
+        if (not status.get("pipelines_rewired_count") and rewired is not None
+                and status_key(source) in rewired):
+            status["pipelines_rewired_count"] = str(rewired[status_key(source)])
         if not truth(status.get("migrated")):
             record(source, "settings", "skipped", "repo is not marked as migrated in repo_status.csv")
             continue
@@ -112,8 +113,17 @@ def run(args, context: MigrationContext) -> int:
                 "codeowners": (f"check existing file, create with {' '.join(owners)}" if owners
                                else "check for existing CODEOWNERS (no owners configured)"),
                 "protected": "apply active ruleset to the GitHub default branch",
+                "dependabot_security_updates_disabled": "disable automatic Dependabot security update PRs",
+                "allow_auto_merge": "allow pull requests to be auto-merged",
+                "ruleset_checks_disabled": "remove required status checks from the managed ruleset",
+                "ruleset_conversation_resolution_required": "require all review conversations to be resolved",
+                "quality_gate_disabled": "disable the Quality Gate workflow",
+                "format_check_disabled": "disable the Format Check workflow",
             }
-            for field in ("codeowners", "protected", "autolink", "codeql"):
+            for field in ("codeowners", "protected", "autolink",
+                          "dependabot_security_updates_disabled", "allow_auto_merge",
+                          "ruleset_checks_disabled", "ruleset_conversation_resolution_required",
+                          "quality_gate_disabled", "format_check_disabled"):
                 record(source, field, "already-applied" if truth(status.get(field)) else "dry-run",
                        "" if truth(status.get(field)) else details.get(field, "would apply"))
             continue
@@ -139,7 +149,9 @@ def run(args, context: MigrationContext) -> int:
                 save_status(status_rows)
                 record(source, "codeowners", "failed", str(exc))
 
-        if truth(status.get("protected")):
+        if (truth(status.get("protected"))
+                and truth(status.get("ruleset_checks_disabled"))
+                and truth(status.get("ruleset_conversation_resolution_required"))):
             record(source, "protected", "already-applied")
         elif not truth(status.get("codeowners")):
             message = "Resolve the CODEOWNERS failure above and rerun step 8"
@@ -151,6 +163,8 @@ def run(args, context: MigrationContext) -> int:
                 ruleset_id = context.gh.ensure_default_branch_ruleset(target)
                 status["ruleset_id"] = str(ruleset_id)
                 status["protected"] = "true"
+                status["ruleset_checks_disabled"] = "true"
+                status["ruleset_conversation_resolution_required"] = "true"
                 clear_error(status, "protected")
                 status["settings_updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 save_status(status_rows)
@@ -175,20 +189,70 @@ def run(args, context: MigrationContext) -> int:
                 save_status(status_rows)
                 record(source, "autolink", "failed", str(exc))
 
-        if truth(status.get("codeql")):
-            record(source, "codeql", "already-applied")
+        # CodeQL default setup is currently skipped because the API returns 403.
+        clear_error(status, "codeql")
+        record(source, "codeql", "skipped", "CodeQL setup disabled in step 8")
+
+        # Dependabot's dynamic workflow is GitHub-managed and cannot be disabled through
+        # the Actions workflow API. Security updates are disabled separately below.
+        clear_error(status, "dependabot_updates_disabled")
+        record(source, "dependabot_updates", "skipped",
+               "GitHub-managed dynamic workflow; disable version updates by removing .github/dependabot.yml")
+
+        if truth(status.get("dependabot_security_updates_disabled")):
+            record(source, "dependabot_security_updates", "already-applied")
         else:
             try:
-                context.gh.enable_codeql_default_setup(source["gh_repo"])
-                status["codeql"] = "true"
-                clear_error(status, "codeql")
+                context.gh.disable_dependabot_security_updates(source["gh_repo"])
+                status["dependabot_security_updates_disabled"] = "true"
+                clear_error(status, "dependabot_security_updates")
                 status["settings_updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 save_status(status_rows)
-                record(source, "codeql", "applied", "default setup")
+                record(source, "dependabot_security_updates", "applied", "disabled")
             except (ApiError, RequestException, ValueError) as exc:
-                add_error(status, "codeql", str(exc))
+                add_error(status, "dependabot_security_updates", str(exc))
                 save_status(status_rows)
-                record(source, "codeql", "failed", str(exc))
+                record(source, "dependabot_security_updates", "failed", str(exc))
+
+        if truth(status.get("allow_auto_merge")):
+            record(source, "allow_auto_merge", "already-applied")
+        else:
+            try:
+                context.gh.enable_auto_merge(source["gh_repo"])
+                status["allow_auto_merge"] = "true"
+                clear_error(status, "allow_auto_merge")
+                status["settings_updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                save_status(status_rows)
+                record(source, "allow_auto_merge", "applied", "enabled")
+            except (ApiError, RequestException, ValueError) as exc:
+                add_error(status, "allow_auto_merge", str(exc))
+                save_status(status_rows)
+                record(source, "allow_auto_merge", "failed", str(exc))
+
+        pending_workflows = {
+            setting: name for setting, name in (
+                ("quality_gate_disabled", "Quality Gate"),
+                ("format_check_disabled", "Format Check"),
+            )
+            if not truth(status.get(setting))
+        }
+        if pending_workflows:
+            try:
+                results = context.gh.disable_named_workflows(source["gh_repo"], pending_workflows)
+                for setting, result in results.items():
+                    status[setting] = "true"
+                    clear_error(status, setting)
+                    status["settings_updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    save_status(status_rows)
+                    record(source, setting.removesuffix("_disabled"), result)
+            except (ApiError, RequestException, ValueError) as exc:
+                for setting in pending_workflows:
+                    add_error(status, setting, str(exc))
+                    save_status(status_rows)
+                    record(source, setting.removesuffix("_disabled"), "failed", str(exc))
+        else:
+            record(source, "quality_gate", "already-applied")
+            record(source, "format_check", "already-applied")
 
     if not args.dry_run:
         save_status(status_rows)

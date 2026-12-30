@@ -1,12 +1,13 @@
-"""Run the ADO -> GitHub migration (steps 1-8) for a wave, with a pause to fill in secrets.
+"""Run the ADO -> GitHub migration (steps 1-9) for a wave, with a pause to fill in secrets.
 Step 6 rewires or creates Azure Pipelines in each repo's source project.
 Step 7 applies repository access for existing GitHub teams from output/ado/repos.csv.
 Step 8 applies baseline GitHub repository settings and records them in output/repo_status.csv.
+Step 9 syncs ADO master or main to the GitHub default branch.
 
     python run_migration.py --wave 1                  # all steps
     python run_migration.py --wave 1 --steps 3-5      # only steps 3, 4 and 5
     python run_migration.py --wave 1 --steps 2,4,6    # selected steps
-    python run_migration.py --wave 1 --dry-run        # preview steps 2, 4, 5, 6, 7 and 8
+    python run_migration.py --wave 1 --dry-run        # preview steps 2, 4, 5, 6, 7, 8 and 9
 
 Pauses:
   after step 1  if the selection matches no repos (edit 'wave' in output/ado/repos.csv, type continue)

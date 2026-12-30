@@ -59,7 +59,7 @@ from ..http import ApiError, _check
 from ..logging_config import log
 from ..migration_context import MigrationContext
 from ..naming import gh_name, slugify
-from ..pipeline_yaml import rewrite_branch_references_yaml, transform_yaml
+from ..pipeline_yaml import transform_yaml
 from ..repo_index import RepoIndex
 from ..repo_status import key as status_key, load as load_status, save as save_status
 from ..secret_files import is_split_entry, read_json_file
@@ -319,6 +319,7 @@ def prepare_repository_migration(ado: AdoClient, gh: GhClient, repo: str, base: 
                                 yaml_paths: dict[str, str], source_index: RepoIndex,
                                 gh_org: str, endpoint_id: str,
                                 teams: str, default_branch: str | None = None,
+                                source_project: str = "",
                                 assume_repo_exists: bool = False
                                 ) -> tuple[dict[str, tuple[str, str]], list[dict]]:
     """Prepare YAML, CODEOWNERS and validation workflow changes for one repo."""
@@ -328,12 +329,26 @@ def prepare_repository_migration(ado: AdoClient, gh: GhClient, repo: str, base: 
         return files, [{"gh_repo": repo, "path": "", "status": "repo-missing",
                         "detail": "GitHub repository not found"}]
 
-    for path, project in sorted(yaml_paths.items()):
+    tree = gh._call("GET", f"{gh._repo_path(repo)}/git/trees/{quote(base, safe='')}",
+                    params={"recursive": "1"})
+    existing_paths = {item.get("path") for item in _check(tree).json().get("tree", [])
+                      if item.get("type") == "blob"}
+
+    # Rewired ADO definitions now point at GitHub, so they may no longer appear in
+    # yaml_paths. Scan every YAML file in the repo as well as the known pipeline paths.
+    yaml_projects = dict(yaml_paths)
+    repo_project = source_project or next(iter(yaml_paths.values()), "")
+    for path in existing_paths:
+        if path.lower().endswith((".yml", ".yaml")):
+            yaml_projects.setdefault(path, repo_project)
+
+    for path, project in sorted(yaml_projects.items()):
         response = gh._call("GET", f"{gh._repo_path(repo)}/contents/{quote(path)}",
                             params={"ref": base})
         if response.status_code == 404:
-            report.append({"gh_repo": repo, "path": path, "status": "file-missing",
-                           "detail": f"pipeline YAML not found on {base}"})
+            if path in yaml_paths:
+                report.append({"gh_repo": repo, "path": path, "status": "file-missing",
+                               "detail": f"pipeline YAML not found on {base}"})
             continue
         text = base64.b64decode(_check(response).json().get("content", "")).decode(
             "utf-8", "replace")
@@ -358,41 +373,10 @@ def prepare_repository_migration(ado: AdoClient, gh: GhClient, repo: str, base: 
                       f" -> {ref.get('github_name', '')}")
             if ref.get("source_inferred"):
                 detail += " (source inferred from project and repository alias)"
-            if not ref.get("template_reference"):
-                detail += " (resource alias is not used by a template include)"
             report.append({"gh_repo": repo, "path": path, "alias": ref.get("alias", ""),
                            "status": status, "detail": detail})
         if changed:
             files[path] = (transformed, "Migrate Azure Pipelines repository resources")
-
-    tree = gh._call("GET", f"{gh._repo_path(repo)}/git/trees/{quote(base, safe='')}",
-                    params={"recursive": "1"})
-    existing_paths = {item.get("path") for item in _check(tree).json().get("tree", [])
-                      if item.get("type") == "blob"}
-
-    if default_branch:
-        workflow_paths = sorted(
-            path for path in existing_paths
-            if path.startswith(".github/workflows/")
-            and path.lower().endswith((".yml", ".yaml"))
-        )
-        for path in workflow_paths:
-            response = gh._call("GET", f"{gh._repo_path(repo)}/contents/{quote(path)}",
-                                params={"ref": base})
-            if response.status_code == 404:
-                continue
-            content = base64.b64decode(_check(response).json().get("content", "")).decode(
-                "utf-8", "replace")
-            if path in files:
-                content = files[path][0]
-            try:
-                rewritten, changed = rewrite_branch_references_yaml(content, default_branch)
-            except YAMLError as exc:
-                report.append({"gh_repo": repo, "path": path, "status": "parse-error",
-                               "detail": str(exc).splitlines()[0] if str(exc) else "invalid YAML"})
-                continue
-            if changed:
-                files[path] = (rewritten, "Update workflow branch references")
 
     if ".github/workflows/basic-validation.yml" not in existing_paths:
         content = migration_template("basic-validation.yml").replace(
@@ -651,6 +635,7 @@ def run(args, context: MigrationContext) -> int:
                 cfg.ado_github_service_connection_id,
                 repo_row.get("gh_teams", ""),
                 default_branch=requested_default_branch,
+                source_project=repo_row["ado_project"],
                 assume_repo_exists=(repo in default_branches),
             )
         except (ApiError, RequestException, ValueError, KeyError) as exc:

@@ -10,7 +10,8 @@ from ..config import Config
 from ..github_client import GhClient
 from ..migration_context import MigrationContext
 from . import (add_teams_to_repos, create_ado_pipelines, generate_secrets, inventory,
-               migrate_repos, migrate_variables, placeholder_workflows, repo_settings)
+               migrate_repos, migrate_variables, placeholder_workflows, repo_settings,
+               sync_ado_to_gh)
 
 STEPS = {
     1: ("Inventory", inventory.run),
@@ -21,9 +22,10 @@ STEPS = {
     6: ("Rewire or create Azure Pipelines for GitHub repos", create_ado_pipelines.run),
     7: ("Grant GitHub teams repository access", add_teams_to_repos.run),
     8: ("Configure GitHub repository settings", repo_settings.run),
+    9: ("Sync latest ADO default branch changes to GitHub", sync_ado_to_gh.run),
 }
 DEFAULT_STEPS = f"1-{max(STEPS)}"
-DRY_RUN_STEPS = {2, 4, 5, 6, 7, 8}
+DRY_RUN_STEPS = {2, 4, 5, 6, 7, 8, 9}
 
 
 def parse_steps(text: str) -> list[int]:

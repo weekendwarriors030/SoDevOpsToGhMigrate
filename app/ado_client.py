@@ -149,10 +149,31 @@ class AdoClient:
                 successes.setdefault(build["definition"]["id"], build)
         return successes
 
+    def latest_builds(self, project: str, definition_ids: list[int]) -> dict[int, dict]:
+        """Get the latest build, regardless of status or result, for each definition."""
+        url = f"{self.base}/{quote(project)}/_apis/build/builds"
+        latest = {}
+        for batch in batched(definition_ids, 100):
+            builds = self._paged(url, {
+                "api-version": ADO_API, "definitions": ",".join(map(str, batch)),
+                "queryOrder": "queueTimeDescending",
+                "maxBuildsPerDefinition": 1, "$top": len(batch),
+            })
+            for build in builds:
+                latest.setdefault(build["definition"]["id"], build)
+        return latest
+
     def build_definition(self, project: str, definition_id: int,
                          revision: int | None = None) -> dict:
-        params = {"revision": revision} if revision is not None else {}
-        return self._get(f"{quote(project)}/_apis/build/definitions/{definition_id}", **params)
+        params = {"api-version": ADO_API}
+        if revision is not None:
+            params["revision"] = revision
+        url = f"{self.base}/{quote(project)}/_apis/build/definitions/{definition_id}"
+        return _check(_request(self._thread_session(), "GET", url, params=params)).json()
+
+    def build_timeline(self, project: str, build_id: int) -> dict:
+        """Return the timeline (including task issue messages) for a build."""
+        return self._get(f"{quote(project)}/_apis/build/builds/{build_id}/timeline")
 
     def build_definition_revisions(self, project: str, definition_id: int) -> list[dict]:
         url = f"{self.base}/{quote(project)}/_apis/build/definitions/{definition_id}/revisions"
@@ -164,7 +185,7 @@ class AdoClient:
                                 definition: dict) -> dict:
         url = f"{self.base}/{quote(project)}/_apis/build/definitions/{definition_id}"
         response = _check(_request(
-            self.s, "PUT", url, params={"api-version": ADO_API}, json=definition
+            self._thread_session(), "PUT", url, params={"api-version": ADO_API}, json=definition
         ))
         return response.json()
 
