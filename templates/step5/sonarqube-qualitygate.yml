@@ -1,0 +1,21 @@
+name: Basic PR validation
+
+on:
+  pull_request:
+    branches:
+      - @@BASE_BRANCH@@
+
+permissions:
+  contents: read
+
+jobs:
+  - name: Run SonarQube Scan
+    uses: sonarsource/sonarqube-scan-action@v6
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+      SONAR_ROOT_CERT: ${{ vars.SONAR_ROOT_CERT }}
+    with:
+      args: >
+        -Dsonar.qualitygate.wait=true
+        -Dsonar.qualitygate.timeout=300
